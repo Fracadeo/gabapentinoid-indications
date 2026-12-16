@@ -1,0 +1,1869 @@
+---
+title: "Indications of gabapentin and pregabalin from Norwegian registries (OMOP CDM)"
+author: "Francesco Cadeo"
+params:
+  run: false   # false = document with the code only; true = runs the analysis (inside TSD)
+header-includes:
+  - \usepackage{fvextra}
+  - \DefineVerbatimEnvironment{Highlighting}{Verbatim}{breaklines,commandchars=\\\{\}}
+output:
+  word_document:
+    toc: true
+  pdf_document:
+    toc: true
+---
+
+```{r opzioni, include = FALSE}
+knitr::opts_chunk$set(echo = TRUE, eval = isTRUE(params$run), warning = FALSE, message = TRUE)
+```
+
+Pipeline of my master's thesis in Biostatistics (University of Milano-Bicocca), carried out as an Erasmus
+traineeship at the University of Oslo. The aim is to find out for which diagnoses gabapentin or pregabalin are
+started, using a nested case-control design in new users (2019-2023).
+
+The data are in the secure TSD environment and are not in the repository: only the code is here.
+
+Order of the steps:
+
+1. connection to the OMOP CDM database;
+2. cohorts of new users (2018-2023 and 2019-2023), attrition table and descriptives;
+3. risk-set matching of cases to controls who are not yet users (1:1 and up to 1:4);
+4. diagnoses before the index date by source (KUHR, NPR, LMR) and most frequent codes;
+5. switching between the two drugs (Sankey);
+6. analysis of the matched sample: diagnosis matrix, ORs of the positive and negative controls,
+   screening with six penalised regressions, causal discovery, DML, comparison and triangulation.
+
+# Libraries and connection
+
+```{r librerie}
+library(DBI)            # generic database interface
+library(RPostgres)      # driver PostgreSQL
+library(CDMConnector)   # cdm object on top of the connection
+library(dplyr)
+library(data.table)
+```
+
+```{r connessione}
+# first open the tunnel to the database (from the command prompt, inside TSD):
+#   plink -L <port>:127.0.0.1:<port> <project server>
+# user and password are NOT written here: I keep them in ~/.Renviron (CDM_USER, CDM_PASSWORD)
+con <- DBI::dbConnect(
+  RPostgres::Postgres(),
+  dbname   = Sys.getenv("CDM_DBNAME", "postgres"),
+  host     = Sys.getenv("CDM_HOST", "127.0.0.1"),
+  port     = as.integer(Sys.getenv("CDM_PORT", "5432")),
+  user     = Sys.getenv("CDM_USER"),
+  password = Sys.getenv("CDM_PASSWORD")
+)
+
+# schema with the OMOP tables (read only) and schema where I can write temporary tables
+SCHEMA <- Sys.getenv("CDM_SCHEMA")
+TEMP   <- Sys.getenv("CDM_WRITE_SCHEMA")
+
+cdm <- CDMConnector::cdmFromCon(
+  con          = con,
+  cdmName      = "NLHR",
+  cdmSchema    = SCHEMA,
+  writeSchema  = TEMP,
+  writePrefix  = "frnc_"
+)
+```
+
+```{r costanti}
+# concept_id of the ingredients and of sex in the OMOP vocabulary
+GABAPENTIN_ID <- 797399
+PREGABALIN_ID <- 734354
+FEMALE_ID     <- 8532
+MALE_ID       <- 8507
+
+# exact age in years between two dates
+eta_esatta <- function(data_nascita, data_riferimento) {
+  d1 <- as.POSIXct(data_nascita,     tz = "UTC")
+  d2 <- as.POSIXct(data_riferimento, tz = "UTC")
+  floor(as.numeric(difftime(d2, d1, units = "secs")) / 31557600)
+}
+
+# NorPD and NPR cover 2018-2023: people starting in 2018 do not have a full year of NPR before
+DATA_MIN_NPR <- as.Date("2018-01-01")
+
+# working folder for outputs and intermediate saves (inside TSD)
+DIR_BASE <- Sys.getenv("DIR_TESI", getwd())
+```
+
+# Cohorts and matching: settings
+
+Packages, study parameters, groups of control codes and a few helper functions used later.
+
+```{r impostazioni}
+stopifnot("Connection 'con' is missing" = exists("con"))
+servono <- c("data.table", "Matrix", "survival", "ggplot2", "DBI", "glmnet", "scales")
+mancano <- servono[!vapply(servono, requireNamespace, logical(1), quietly = TRUE)]
+if (length(mancano)) stop("Please install: ", paste(mancano, collapse = ", "))
+library(data.table); library(Matrix); library(survival); library(ggplot2); library(DBI); library(glmnet); library(scales)
+opzionali <- c("SLOPE", "L0Learn", "flare", "ggalluvial")
+HA <- setNames(vapply(opzionali, requireNamespace, logical(1), quietly = TRUE), opzionali)
+print(HA)
+
+# ---------------- Parameters ----------------
+D_MIN  <- as.IDate("2018-01-01"); D_MAX <- as.IDate("2023-12-31")
+INIZIO_2019 <- as.IDate("2019-01-01")   # start of the cohort with a complete NPR look-back
+INDEX_MIN <- INIZIO_2019                # cohort used for the between-person analysis
+LOOKBACK  <- 365L                       # main look-back
+BREVE     <- 30L                        # short window before the index date
+GABA_ID <- 797399L; PREG_ID <- 734354L  # concept_id of the ingredients
+FEMMINA <- 8532L; MASCHIO <- 8507L
+GAP_SWITCH <- 7L
+K_MAX <- 4L; K_LIST <- c(1L, 2L, 4L)
+SOGLIA_PREV <- 0.01; QUOTA_TRAIN <- 0.7
+SEED <- 2026; LOTTO <- 20000L
+TEST_RAPIDO <- TRUE; N_TEST <- 10000L   # only from the matching on: TRUE = 10,000 cases
+N_CAND <- c(50L, 300L)                  # candidates per case in matching rounds 1 and 2
+DIM_LOTTO_CASI <- c(2000L, 300L)        # cases per batch in the two rounds
+FINESTRE <- c(30L, 90L, 365L)           # windows before the index date for codes and ORs
+OUT <- file.path(DIR_BASE, "output_coorti_matching"); dir.create(OUT, showWarnings = FALSE)
+FILTRO_LMR <- "AND LEFT(co.condition_source_value, 3) <> 'LMR'"
+FASCE <- c(-Inf, 17, 34, 54, 74, Inf); FASCE_LAB <- c("<18", "18-34", "35-54", "55-74", "75+")
+
+# ---------------- Diagnosis groups (regex on the features ICD10_xxxx / ICPC2_xxx) ----------------
+CONTROLLI <- list(
+  POS_neuropatia_diabetica = c("^ICD10_G62", "^ICD10_G632", "^ICPC2_N94$"),
+  POS_nevralgia_zoster     = c("^ICD10_G530", "^ICD10_B022", "^ICPC2_S70$"),
+  POS_epilessia            = c("^ICD10_G40", "^ICPC2_N88$"),
+  POS_ansia_GAD            = c("^ICD10_F411", "^ICPC2_P74$"),
+  NEG_cataratta            = c("^ICD10_H25", "^ICD10_H26", "^ICPC2_F92$"),
+  NEG_congiuntivite        = c("^ICD10_H10", "^ICPC2_F70$"),
+  NEG_infezione_resp       = c("^ICD10_J0[0-6]", "^ICPC2_R74$"))
+ALTRE <- list(
+  ALT_mal_di_schiena_radicolare = c("^ICPC2_L86$", "^ICD10_M541", "^ICD10_M511", "^ICD10_M545"),
+  ALT_fibromialgia       = c("^ICD10_M797"),
+  ALT_artrosi            = c("^ICD10_M1[5-9]", "^ICPC2_L89$", "^ICPC2_L90$", "^ICPC2_L91$"),
+  ALT_tunnel_carpale     = c("^ICD10_G560", "^ICPC2_N93$"),
+  ALT_emicrania_cefalea  = c("^ICD10_G43", "^ICD10_G44", "^ICPC2_N89$", "^ICPC2_N01$", "^ICPC2_N02$"),
+  ALT_insonnia           = c("^ICD10_G470", "^ICD10_F51", "^ICPC2_P06$"),
+  ALT_depressione        = c("^ICD10_F3[2-3]", "^ICPC2_P76$", "^ICPC2_P03$"),
+  ALT_gambe_senza_riposo = c("^ICD10_G258"),
+  ALT_vampate            = c("^ICD10_N95", "^ICPC2_X11$"),
+  ALT_prurito            = c("^ICD10_L29", "^ICPC2_S02$"),
+  ALT_alcol              = c("^ICD10_F10", "^ICPC2_P15$", "^ICPC2_P16$"),
+  ALT_tumore             = c("^ICD10_C"))
+GRUPPI <- c(CONTROLLI, ALTRE)
+
+tipo_gruppo <- function(g) fifelse(startsWith(g, "POS"), "Positive control",
+                           fifelse(startsWith(g, "NEG"), "Negative control", "Other candidate indication"))
+nome_breve  <- function(g) gsub("_", " ", sub("^(POS|NEG|ALT)_", "", g))
+etichetta <- function(feat, gruppi = CONTROLLI) {
+  out <- data.table(feature = feat, gruppo = NA_character_)
+  for (g in names(gruppi)) out[is.na(gruppo) & grepl(paste(gruppi[[g]], collapse = "|"), feature), gruppo := g]
+  out[, tipo := fifelse(is.na(gruppo), NA_character_,
+                fifelse(startsWith(gruppo, "POS"), "POS", fifelse(startsWith(gruppo, "NEG"), "NEG", "ALT")))]
+  out[]
+}
+
+# ---------------- Charlson (Quan 2005, ICD-10; original Charlson weights) ----------------
+CH_MAP <- list(
+  mi = c("^I21", "^I22", "^I252"),
+  chf = c("^I099", "^I110", "^I130", "^I132", "^I255", "^I420", "^I42[5-9]", "^I43", "^I50", "^P290"),
+  pvd = c("^I70", "^I71", "^I731", "^I738", "^I739", "^I771", "^I790", "^I792", "^K551", "^K558", "^K559", "^Z958", "^Z959"),
+  cevd = c("^G45", "^G46", "^H340", "^I6"),
+  dementia = c("^F0[0-3]", "^F051", "^G30", "^G311"),
+  cpd = c("^I278", "^I279", "^J4[0-7]", "^J6[0-7]", "^J684", "^J701", "^J703"),
+  rheum = c("^M05", "^M06", "^M315", "^M3[2-4]", "^M351", "^M353", "^M360"),
+  pud = c("^K2[5-8]"),
+  mld = c("^B18", "^K70[0-3]", "^K709", "^K71[3-5]", "^K717", "^K73", "^K74", "^K760", "^K76[2-4]", "^K768", "^K769", "^Z944"),
+  diab = c("^E1[0-4][01689]"),
+  diabwc = c("^E1[0-4][2-57]"),
+  hp = c("^G041", "^G114", "^G801", "^G802", "^G81", "^G82", "^G83[0-4]", "^G839"),
+  rend = c("^I120", "^I131", "^N03[2-7]", "^N05[2-7]", "^N18", "^N19", "^N250", "^Z49[0-2]", "^Z940", "^Z992"),
+  canc = c("^C[01]", "^C2[0-6]", "^C3[0-4]", "^C3[7-9]", "^C4[01]", "^C43", "^C4[5-9]", "^C5[0-8]", "^C6",
+           "^C7[0-6]", "^C8[1-5]", "^C88", "^C9[0-7]"),
+  msld = c("^I850", "^I859", "^I864", "^I982", "^K704", "^K711", "^K721", "^K729", "^K76[5-7]"),
+  metacanc = c("^C7[7-9]", "^C80"),
+  aids = c("^B2[0-2]", "^B24"))
+CH_PESO <- c(mi = 1, chf = 1, pvd = 1, cevd = 1, dementia = 1, cpd = 1, rheum = 1, pud = 1, mld = 1, diab = 1,
+             diabwc = 2, hp = 2, rend = 2, canc = 2, msld = 3, metacanc = 6, aids = 6)
+
+# ---------------- Helpers ----------------
+scrivi_temp <- function(dt, nome) dbWriteTable(con, Id(schema = TEMP, table = nome), as.data.frame(dt), overwrite = TRUE)
+leggi <- function(sql) as.data.table(dbGetQuery(con, sql))
+mappa <- function(src) {
+  fonte <- trimws(sub("\\|.*$", "", src))
+  voc   <- trimws(sub("^[^|]*\\|([^|]*)\\|.*$", "\\1", src))
+  cod   <- toupper(gsub("[^A-Za-z0-9]", "", sub("^.*\\|", "", src)))
+  cod   <- sub("^ICD(10)?", "", cod)
+  feat  <- fifelse(grepl("ICD", voc, ignore.case = TRUE), paste0("ICD10_", substr(cod, 1, 4)),
+           fifelse(grepl("ICPC", voc, ignore.case = TRUE), paste0("ICPC2_", substr(cod, 1, 3)), NA_character_))
+  list(fonte, feat)
+}
+eta_anni <- function(nascita, data) {
+  a <- year(data) - year(nascita)
+  a - as.integer((month(data) * 100L + mday(data)) < (month(nascita) * 100L + mday(nascita)))
+}
+auc <- function(y, p) {
+  ok <- !is.na(p); y <- y[ok]; p <- p[ok]; n1 <- as.numeric(sum(y == 1)); n0 <- as.numeric(sum(y == 0))
+  if (n1 == 0 || n0 == 0) return(NA_real_)
+  r <- frank(p); (sum(r[y == 1]) - n1 * (n1 + 1) / 2) / (n1 * n0)
+}
+wilson <- function(x, n, z = 1.96) {
+  if (n == 0) return(c(NA_real_, NA_real_))
+  p <- x / n; d <- 1 + z^2 / n; c0 <- p + z^2 / (2 * n); m <- z * sqrt(p * (1 - p) / n + z^2 / (4 * n^2))
+  c((c0 - m) / d, (c0 + m) / d)
+}
+cartella  <- function(sotto) { d <- file.path(OUT, sotto); dir.create(d, showWarnings = FALSE, recursive = TRUE); d }
+salva_tab <- function(x, nome, sotto = ".") fwrite(x, file.path(cartella(sotto), paste0(nome, ".csv")))
+salva_fig <- function(g, nome, sotto = ".", w = 10, h = 7) {
+  print(g); ggsave(file.path(cartella(sotto), paste0(nome, ".png")), g, width = w, height = h, dpi = 300)
+}
+COL_M <- c(LASSO = "#1f77b4", ElasticNet = "#bcbd22", SLOPE = "#e377c2", L0 = "#2ca02c", Dantzig = "#d62728")
+COL_D <- c(gabapentin = "#2c5f8a", pregabalin = "#c96a1b")
+
+# Diagnoses in the windows w (rid, person_id, start_d, end_d) -> data.table(rid, feature, fonte, dt)
+estrai_diagnosi <- function(w, nome) {
+  w <- as.data.table(w)
+  vuoto <- data.table(rid = integer(), feature = character(), fonte = character(), dt = as.IDate(character()))
+  if (!nrow(w)) return(vuoto)
+  ids <- unique(w$person_id); lotti <- split(ids, ceiling(seq_along(ids) / LOTTO))
+  ris <- lapply(lotti, function(b) {
+    scrivi_temp(w[person_id %in% b, list(rid, person_id, start_d = as.Date(start_d), end_d = as.Date(end_d))], nome)
+    r <- leggi(sprintf("
+      SELECT f.rid, co.condition_source_value AS src, co.condition_start_date AS dt
+      FROM %s.%s f JOIN %s.condition_occurrence co
+        ON co.person_id = f.person_id AND co.condition_start_date BETWEEN f.start_d AND f.end_d
+      WHERE co.condition_source_value IS NOT NULL %s", TEMP, nome, SCHEMA, FILTRO_LMR))
+    if (!nrow(r)) return(NULL)
+    r[, c("fonte", "feature") := mappa(src)]
+    unique(r[!is.na(feature), list(rid = as.integer(rid), feature, fonte, dt = as.IDate(dt))])
+  })
+  ris <- rbindlist(ris)
+  if (!nrow(ris)) vuoto else ris
+}
+
+# Number of diagnoses (distinct codes, LMR excluded) in the windows w: rid, n_diag (counted in the database)
+conta_diagnosi <- function(w, nome) {
+  w <- as.data.table(w)
+  ids <- unique(w$person_id); lotti <- split(ids, ceiling(seq_along(ids) / (LOTTO * 2L)))
+  ris <- rbindlist(lapply(lotti, function(b) {
+    scrivi_temp(w[person_id %in% b, list(rid, person_id, start_d = as.Date(start_d), end_d = as.Date(end_d))], nome)
+    leggi(sprintf("
+      SELECT f.rid, COUNT(DISTINCT co.condition_source_value) AS n_diag
+      FROM %s.%s f JOIN %s.condition_occurrence co
+        ON co.person_id = f.person_id AND co.condition_start_date BETWEEN f.start_d AND f.end_d
+      WHERE co.condition_source_value IS NOT NULL %s
+      GROUP BY f.rid", TEMP, nome, SCHEMA, FILTRO_LMR))
+  }))
+  out <- data.table(rid = w$rid, n_diag = 0L)
+  if (nrow(ris)) out[ris, n_diag := as.integer(i.n_diag), on = "rid"]
+  out
+}
+
+# Charlson and number of diagnoses (LMR excluded) per window: rid, n_diag, ch (counted in the database, ICD-10 codes only)
+charlson_e_conteggio <- function(w, nome) {
+  w <- as.data.table(w)
+  ids <- unique(w$person_id); lotti <- split(ids, ceiling(seq_along(ids) / LOTTO))
+  cnt <- list(); icd <- list()
+  for (b in lotti) {
+    scrivi_temp(w[person_id %in% b, list(rid, person_id, start_d = as.Date(start_d), end_d = as.Date(end_d))], nome)
+    cnt[[length(cnt) + 1]] <- leggi(sprintf("
+      SELECT f.rid, COUNT(DISTINCT co.condition_source_value) AS n_diag
+      FROM %s.%s f JOIN %s.condition_occurrence co
+        ON co.person_id = f.person_id AND co.condition_start_date BETWEEN f.start_d AND f.end_d
+      WHERE co.condition_source_value IS NOT NULL %s GROUP BY f.rid", TEMP, nome, SCHEMA, FILTRO_LMR))
+    icd[[length(icd) + 1]] <- leggi(sprintf("
+      SELECT DISTINCT f.rid, co.condition_source_value AS src
+      FROM %s.%s f JOIN %s.condition_occurrence co
+        ON co.person_id = f.person_id AND co.condition_start_date BETWEEN f.start_d AND f.end_d
+      WHERE co.condition_source_value LIKE '%%ICD%%' %s", TEMP, nome, SCHEMA, FILTRO_LMR))
+  }
+  out <- data.table(rid = as.integer(w$rid), n_diag = 0L, ch = 0)
+  cnt <- rbindlist(cnt)
+  if (nrow(cnt)) out[cnt, n_diag := as.integer(i.n_diag), on = "rid"]
+  icd <- rbindlist(icd)
+  if (nrow(icd)) {
+    icd[, c("fonte", "feature") := mappa(src)]
+    chx <- charlson(icd[!is.na(feature), list(rid = as.integer(rid), feature)])
+    if (nrow(chx)) out[chx, ch := i.ch, on = "rid"]
+  }
+  out
+}
+
+# Charlson per rid from the diagnoses
+charlson <- function(d) {
+  x <- unique(d[startsWith(feature, "ICD10_"), list(rid, code = sub("^ICD10_", "", feature))])
+  if (!nrow(x)) return(data.table(rid = integer(), ch = numeric()))
+  for (k in names(CH_MAP)) x[, (k) := grepl(paste(CH_MAP[[k]], collapse = "|"), code)]
+  y <- x[, lapply(.SD, any), by = rid, .SDcols = names(CH_MAP)]
+  y[mld & msld, mld := FALSE]; y[diab & diabwc, diab := FALSE]; y[canc & metacanc, canc := FALSE]
+  M <- as.matrix(y[, names(CH_MAP), with = FALSE]) * 1
+  y[, ch := as.numeric(M %*% CH_PESO[names(CH_MAP)])]
+  y[, list(rid, ch)]
+}
+
+# Binary matrix (rows = rid 1..n); 'giorni' = only diagnoses in the last days before the index date
+matrice <- function(d, n, giorni = NULL, index = NULL) {
+  if (!is.null(giorni)) { lim <- index[d$rid] - giorni; d <- d[dt >= lim] }
+  d <- unique(d[, list(rid, feature)])
+  f <- sort(unique(d$feature))
+  sparseMatrix(i = d$rid, j = match(d$feature, f), x = 1, dims = c(n, length(f)), dimnames = list(NULL, f))
+}
+gruppi_da <- function(X) {
+  G <- sapply(names(GRUPPI), function(g) {
+    j <- grep(paste(GRUPPI[[g]], collapse = "|"), colnames(X))
+    if (!length(j)) rep(0L, nrow(X)) else as.integer(Matrix::rowSums(X[, j, drop = FALSE]) > 0)
+  })
+  matrix(G, nrow = nrow(X), dimnames = list(NULL, names(GRUPPI)))
+}
+cat("OK: settings\n")
+```
+
+# 1. Base data
+
+I download from the CDM the persons, the observation periods and all dispensings of gabapentin and pregabalin (through concept_ancestor, so that every product is included).
+
+```{r base}
+persone <- leggi(sprintf("SELECT person_id, gender_concept_id AS sex, birth_datetime FROM %s.person", SCHEMA))
+persone[, nascita := as.IDate(birth_datetime)][, birth_datetime := NULL]
+op <- leggi(sprintf("SELECT person_id, observation_period_start_date AS op_start,
+                            observation_period_end_date AS op_end FROM %s.observation_period", SCHEMA))
+op[, `:=`(op_start = as.IDate(op_start), op_end = as.IDate(op_end))]
+
+disp <- leggi(sprintf("
+  SELECT de.person_id, de.drug_exposure_start_date AS dt, ca.ancestor_concept_id AS ingr
+  FROM %1$s.drug_exposure de
+  JOIN %1$s.concept_ancestor ca ON ca.descendant_concept_id = de.drug_concept_id
+  WHERE ca.ancestor_concept_id IN (%2$d, %3$d)", SCHEMA, GABA_ID, PREG_ID))
+disp[, `:=`(dt = as.IDate(dt), farmaco = fifelse(ingr == GABA_ID, "gabapentin", "pregabalin"))]
+disp <- disp[dt >= D_MIN & dt <= D_MAX]
+record <- disp[, list(n = .N), by = farmaco]                 # step 0: all records (prescriptions)
+disp <- unique(disp[, list(person_id, dt, farmaco)])
+
+prime_f <- disp[, list(prima = min(dt)), by = list(person_id, farmaco)]
+pf <- dcast(prime_f, person_id ~ farmaco, value.var = "prima")
+if (!"gabapentin" %in% names(pf)) pf[, gabapentin := as.IDate(NA)]
+if (!"pregabalin" %in% names(pf)) pf[, pregabalin := as.IDate(NA)]
+pf[, index_date := pmin(gabapentin, pregabalin, na.rm = TRUE)]
+pf[, drug := fifelse(!is.na(gabapentin) & gabapentin == index_date, "gabapentin", "pregabalin")]
+pf[, altro := fifelse(drug == "gabapentin", pregabalin, gabapentin)]
+pf[, escluso_switch := !is.na(altro) & as.integer(altro - index_date) <= GAP_SWITCH]
+pf <- merge(pf, persone, by = "person_id", all.x = TRUE)
+
+# Observation at the index date: inside an observation period? with 365 days before?
+oj <- merge(pf[, list(person_id, index_date)], op, by = "person_id", allow.cartesian = TRUE)
+oj[, dentro := op_start <= index_date & op_end >= index_date]
+oj[, lb_ok := dentro & op_start <= index_date - LOOKBACK]
+st <- oj[, list(dentro = any(dentro), lb_ok = any(lb_ok)), by = person_id]
+pf <- merge(pf, st, by = "person_id", all.x = TRUE)
+pf[is.na(dentro), dentro := FALSE]; pf[is.na(lb_ok), lb_ok := FALSE]
+pf[, eta := eta_anni(nascita, index_date)]
+
+# Number of diagnoses in the look-back (for people with 365 days of look-back not excluded for switching)
+w_lb <- pf[escluso_switch == FALSE & lb_ok == TRUE, list(person_id, start_d = index_date - LOOKBACK, end_d = index_date - 1L)]
+w_lb[, rid := .I]
+nd <- conta_diagnosi(w_lb, "v6_conta")
+w_lb <- merge(w_lb, nd, by = "rid")
+pf <- merge(pf, w_lb[, list(person_id, n_diag)], by = "person_id", all.x = TRUE)
+
+stopifnot(nrow(persone) > 0, nrow(op) > 0, nrow(disp) > 0, nrow(pf) > 0)
+print(record)
+print(pf[, .N, by = list(anno = year(index_date), drug)][order(anno, drug)])
+cat("OK: base data -", nrow(pf), "persons with at least one gabapentinoid\n")
+```
+
+# 2. Cohorts 2018-2023 and 2019-2023: attrition table and descriptives
+
+I build the two cohorts of new users and count how many people leave at each criterion. The 2019 cohort is the main one because it has a full year of NPR before.
+
+```{r coorti-funzioni}
+# Attrition table: steps 0-1 by drug (a person with both counts in both columns), from step 2 one person = one drug
+attrition <- function(da_2019) {
+  p1 <- disp[, list(n = uniqueN(person_id)), by = farmaco]
+  entrambi <- disp[, uniqueN(farmaco), by = person_id][V1 == 2, .N]
+  s2 <- pf[escluso_switch == FALSE]
+  s3a <- s2[lb_ok == TRUE]
+  passi <- list(
+    list("0. All records (prescriptions)", record$n[match(c("gabapentin", "pregabalin"), record$farmaco)], sum(record$n), NA_integer_),
+    list("1. Individuals with >=1 prescription (per drug)", p1$n[match(c("gabapentin", "pregabalin"), p1$farmaco)], uniqueN(disp$person_id), entrambi),
+    list("2. First gabapentinoid prescription per person (other one not within 7 days)", s2[, .N, by = drug][match(c("gabapentin", "pregabalin"), drug), N], nrow(s2), NA_integer_),
+    list("3a. >=1 year of look-back", s3a[, .N, by = drug][match(c("gabapentin", "pregabalin"), drug), N], nrow(s3a), NA_integer_))
+  s_fin <- s3a
+  if (da_2019) {
+    s3b <- s3a[index_date >= INIZIO_2019]
+    passi[[length(passi) + 1]] <- list("3b. Index date from 2019 (complete NPR look-back)",
+                                       s3b[, .N, by = drug][match(c("gabapentin", "pregabalin"), drug), N], nrow(s3b), NA_integer_)
+    s_fin <- s3b
+  }
+  s4 <- s_fin[n_diag >= 1]
+  passi[[length(passi) + 1]] <- list("4. >=1 diagnosis in the look-back", s4[, .N, by = drug][match(c("gabapentin", "pregabalin"), drug), N], nrow(s4), NA_integer_)
+  tab <- rbindlist(lapply(passi, function(p) data.table(step = p[[1]], gabapentin = p[[2]][1], pregabalin = p[[2]][2],
+                                                       both = p[[4]], total = p[[3]])))
+  tab[is.na(gabapentin), gabapentin := 0L]; tab[is.na(pregabalin), pregabalin := 0L]
+  tab[, `:=`(lost_gabapentin = shift(gabapentin) - gabapentin, lost_pregabalin = shift(pregabalin) - pregabalin,
+             lost_total = shift(total) - total)]
+  tab[1:2, c("lost_gabapentin", "lost_pregabalin", "lost_total") := NA]
+  list(tab = tab, coorte = s4, prima_diag = s_fin)
+}
+
+# Reasons for exclusion, in the order in which the criteria are applied (each person counted once)
+motivi <- function(da_2019) {
+  x <- copy(pf)
+  x[, motivo := fcase(escluso_switch, "First prescription of the other gabapentinoid within 7 days",
+                      !dentro, "Index date outside observation periods",
+                      !lb_ok, "Look-back < 365 days",
+                      da_2019 & index_date < INIZIO_2019, "Index date before 2019 (incomplete NPR look-back)",
+                      is.na(n_diag) | n_diag == 0, "No diagnosis in the look-back",
+                      default = "Included")]
+  r <- dcast(x[, .N, by = list(motivo, drug)], motivo ~ drug, value.var = "N", fill = 0)
+  r[, total := rowSums(.SD), .SDcols = setdiff(names(r), "motivo")]
+  ordine <- c("First prescription of the other gabapentinoid within 7 days", "Index date outside observation periods",
+              "Look-back < 365 days", "Index date before 2019 (incomplete NPR look-back)", "No diagnosis in the look-back", "Included")
+  r[order(match(motivo, ordine))]
+}
+
+# Descriptives of the cohort (step 4) and of the subgroup without diagnoses
+descrittive <- function(coorte, prima_diag, etichetta_coorte, sotto) {
+  cc <- copy(coorte)
+  cc[, `:=`(sesso = fifelse(sex == FEMMINA, "F", fifelse(sex == MASCHIO, "M", "Other")),
+            fascia = cut(eta, FASCE, labels = FASCE_LAB), anno = year(index_date))]
+  t1 <- cc[, list(n = .N, eta_media = round(mean(eta), 1), eta_sd = round(sd(eta), 1),
+                  eta_mediana = as.numeric(median(eta)), eta_q1 = as.numeric(quantile(eta, 0.25)), eta_q3 = as.numeric(quantile(eta, 0.75)),
+                  donne_pct = round(100 * mean(sesso == "F"), 1),
+                  diagnosi_media = round(mean(n_diag), 1), diagnosi_mediana = as.numeric(median(n_diag))), by = drug]
+  t1 <- rbind(t1, cc[, list(drug = "total", n = .N, eta_media = round(mean(eta), 1), eta_sd = round(sd(eta), 1),
+                            eta_mediana = as.numeric(median(eta)), eta_q1 = as.numeric(quantile(eta, 0.25)), eta_q3 = as.numeric(quantile(eta, 0.75)),
+                            donne_pct = round(100 * mean(sesso == "F"), 1),
+                            diagnosi_media = round(mean(n_diag), 1), diagnosi_mediana = as.numeric(median(n_diag)))])
+  t_sex_age <- dcast(cc[, .N, by = list(drug, sesso, fascia)], drug + sesso ~ fascia, value.var = "N", fill = 0)
+  t_anno <- dcast(cc[, .N, by = list(drug, anno)], anno ~ drug, value.var = "N", fill = 0)
+  pd <- copy(prima_diag)
+  pd[, categoria := fifelse(is.na(n_diag) | n_diag == 0, "0. No diagnosis", fifelse(n_diag == 1, "1. One diagnosis", "2. Multiple diagnoses"))]
+  t_ndiag <- dcast(pd[, .N, by = list(drug, categoria)], categoria ~ drug, value.var = "N", fill = 0)
+  zero <- pd[categoria == "0. No diagnosis"]
+  zero[, `:=`(sesso = fifelse(sex == FEMMINA, "F", fifelse(sex == MASCHIO, "M", "Other")), fascia = cut(eta, FASCE, labels = FASCE_LAB))]
+  t_zero <- if (nrow(zero)) dcast(zero[, .N, by = list(drug, sesso, fascia)], drug + sesso ~ fascia, value.var = "N", fill = 0) else data.table(note = "no person without diagnoses")
+  cat("\n==== Cohort", etichetta_coorte, "====\n"); print(t1); print(t_sex_age); print(t_anno); print(t_ndiag); print(t_zero)
+  salva_tab(t1, "descrittive_generali", sotto); salva_tab(t_sex_age, "sesso_eta", sotto); salva_tab(t_anno, "anno_indice", sotto)
+  salva_tab(t_ndiag, "numero_diagnosi_lookback", sotto); salva_tab(t_zero, "senza_diagnosi_sesso_eta", sotto)
+
+  pir <- cc[sesso %in% c("F", "M"), .N, by = list(drug, sesso, fascia)][, pct := N / sum(N), by = drug]
+  salva_fig(ggplot(pir, aes(fascia, ifelse(sesso == "M", -pct, pct), fill = sesso)) + geom_col() + coord_flip() + facet_wrap(~ drug) +
+    scale_y_continuous(labels = function(x) percent(abs(x))) + scale_fill_manual(values = c(M = "#2C5F8A", F = "#B5413A"), labels = c(F = "Women", M = "Men")) +
+    labs(title = paste("New users by age and sex - cohort", etichetta_coorte), x = "Age group", y = "Share of users of the drug", fill = NULL) +
+    theme_minimal(base_size = 12), "fig_piramidi", sotto)
+  salva_fig(ggplot(cc, aes(eta, colour = drug)) + geom_density(linewidth = 1) + scale_colour_manual(values = COL_D) +
+    labs(title = paste("Age at first prescription - cohort", etichetta_coorte), x = "Age (years)", y = "Density", colour = NULL) +
+    theme_minimal(base_size = 12), "fig_densita_eta", sotto, h = 5)
+  salva_fig(ggplot(cc[, .N, by = list(drug, anno)], aes(factor(anno), N, fill = drug)) + geom_col(position = "dodge") +
+    scale_fill_manual(values = COL_D) + labs(title = paste("New users by year of the first prescription - cohort", etichetta_coorte),
+    x = "Year", y = "Number of new users", fill = NULL) + theme_minimal(base_size = 12), "fig_anno_indice", sotto, h = 5)
+  t1
+}
+cat("OK: cohort functions\n")
+```
+
+## 2.1 Cohort 2018-2023
+
+```{r coorte-2018}
+A18 <- attrition(da_2019 = FALSE)
+print(A18$tab); salva_tab(A18$tab, "attrition_table", "coorte_2018_2023")
+M18 <- motivi(da_2019 = FALSE)
+print(M18); salva_tab(M18, "motivi_esclusione", "coorte_2018_2023")
+D18 <- descrittive(A18$coorte, A18$prima_diag, "2018-2023", "coorte_2018_2023")
+cat("OK: cohort 2018-2023 -", nrow(A18$coorte), "persons\n")
+```
+
+## 2.2 Cohort 2019-2023
+
+```{r coorte-2019}
+A19 <- attrition(da_2019 = TRUE)
+print(A19$tab); salva_tab(A19$tab, "attrition_table", "coorte_2019_2023")
+M19 <- motivi(da_2019 = TRUE)
+print(M19); salva_tab(M19, "motivi_esclusione", "coorte_2019_2023")
+D19 <- descrittive(A19$coorte, A19$prima_diag, "2019-2023", "coorte_2019_2023")
+
+# Comparison of the two cohorts
+confronto <- rbind(D18[, coorte := "2018-2023"], D19[, coorte := "2019-2023"])
+setcolorder(confronto, "coorte")
+print(confronto); salva_tab(confronto, "confronto_coorti")
+cat("OK: cohort 2019-2023 -", nrow(A19$coorte), "persons\n")
+```
+
+# 3. Risk-set matching without replacement (cohort 2019-2023)
+
+Each case is matched to controls of the same sex and year of birth, observed for at least 365 days, with a similar Charlson index and who have not started the drug on that day.
+
+Main analysis: **1:1** matching. Alternative analyses: a second, independent matching with up to 4 controls per
+case; from it I take 1:2 (the two closest controls) and 1:4, to see how much and where more controls help.
+
+
+Rules (the same for both matchings): same sex and age in completed years at the case's index date; no
+gabapentinoid before the index date (it may come later); observed for at least 365 days and still observed;
+at least one diagnosis in the look-back; Charlson (same window, computed at the case's index date) within +-1;
+closest by Charlson, ties at random; each person used as a control only once (without replacement).
+Round 1: 50 candidates per case; round 2: 300 candidates for the cases still without controls.
+
+```{r casi}
+casi <- A19$coorte[!is.na(sex) & !is.na(nascita), list(set_id = person_id, person_id, index_date, drug, sex, nascita, eta)]
+if (TEST_RAPIDO) { set.seed(SEED); casi <- casi[sample.int(.N, min(.N, N_TEST))] }
+casi[, rid := .I]
+cm_casi <- charlson_e_conteggio(casi[, list(rid, person_id, start_d = index_date - LOOKBACK, end_d = index_date - 1L)], "v7_casi")
+casi <- merge(casi, cm_casi, by = "rid")
+casi <- casi[n_diag >= 1]
+casi[, chiave := paste(sex, year(nascita), sep = "_")]
+set.seed(SEED); casi <- casi[sample.int(.N)]          # random order: the greedy matching does not follow the calendar
+print(casi[, .N, by = list(charlson = pmin(ch, 6))][order(charlson)])
+cat("OK: cases to match", nrow(casi), if (TEST_RAPIDO) "(TEST_RAPIDO)" else "", "\n")
+```
+
+```{r matching-funzione}
+# Pool: one row per person; observation periods are checked separately (a person can have more than one)
+pool <- persone[!is.na(nascita) & !is.na(sex), list(person_id, sex, nascita)]
+pool <- merge(pool, pf[, list(person_id, prima_g = index_date)], by = "person_id", all.x = TRUE)
+pool[, chiave := paste(sex, year(nascita), sep = "_")]
+pool[, pidx := .I]
+grp <- split(pool$pidx, pool$chiave)
+
+esegui_matching <- function(K, etichetta_m, seed) {
+  set.seed(seed)
+  usato <- logical(nrow(pool))                       # TRUE = already used as a control
+  ris <- list(); da <- casi
+  for (r in seq_along(N_CAND)) {
+    lotti <- split(seq_len(nrow(da)), ceiling(seq_len(nrow(da)) / DIM_LOTTO_CASI[r]))
+    cat(sprintf("\n[%s] Round %d: %d cases, %d batches\n", etichetta_m, r, nrow(da), length(lotti)))
+    pb <- txtProgressBar(max = length(lotti), style = 3)
+    for (l in seq_along(lotti)) {
+      b <- da[lotti[[l]]]
+      # 1) candidates not used yet, same sex and year of birth
+      cand <- rbindlist(lapply(seq_len(nrow(b)), function(i) {
+        g <- grp[[b$chiave[i]]]
+        if (is.null(g)) return(NULL)
+        g <- g[!usato[g]]
+        if (!length(g)) return(NULL)
+        data.table(set_id = b$set_id[i], pidx = g[sample.int(length(g), min(length(g), N_CAND[r]))])
+      }))
+      if (nrow(cand)) {
+        cand[, `:=`(person_id = pool$person_id[pidx], nascita = pool$nascita[pidx], prima_g = pool$prima_g[pidx])]
+        cand <- merge(cand, b[, list(set_id, index_date, eta_caso = eta, pid_caso = person_id, ch_caso = ch)], by = "set_id")
+        # 2) risk-set rules
+        cand <- cand[person_id != pid_caso & (is.na(prima_g) | prima_g > index_date)]
+        cand <- cand[eta_anni(nascita, index_date) == eta_caso]
+        oss <- merge(cand[, list(set_id, person_id, index_date)], op, by = "person_id", allow.cartesian = TRUE)
+        oss <- unique(oss[op_start <= index_date - LOOKBACK & op_end >= index_date, list(set_id, person_id)])
+        cand <- merge(cand, oss, by = c("set_id", "person_id"))
+      }
+      if (nrow(cand)) {
+        # 3) Charlson and number of diagnoses of the candidate at the case's index date
+        cand[, rid := .I]
+        cm <- charlson_e_conteggio(cand[, list(rid, person_id, start_d = index_date - LOOKBACK, end_d = index_date - 1L)],
+                                   paste0("v7_cand_", K))
+        cand <- merge(cand, cm, by = "rid")
+        cand <- cand[n_diag >= 1 & abs(ch - ch_caso) <= 1]
+        cand[, `:=`(dist = abs(ch - ch_caso), rnd = runif(.N))]
+        setorder(cand, set_id, dist, rnd)
+        # 4) greedy choice without replacement, in the (random) order of the cases
+        per_caso <- split(cand, by = "set_id")
+        out <- vector("list", nrow(b))
+        for (i in seq_len(nrow(b))) {
+          x <- per_caso[[as.character(b$set_id[i])]]
+          if (is.null(x)) next
+          x <- unique(x[!usato[x$pidx]], by = "pidx")
+          if (!nrow(x)) next
+          x <- x[seq_len(min(K, nrow(x)))]
+          usato[x$pidx] <- TRUE
+          out[[i]] <- x[, list(set_id, control_person_id = person_id, ch_control = ch, n_diag_control = n_diag, dist)]
+        }
+        ris[[length(ris) + 1]] <- rbindlist(out)
+      }
+      setTxtProgressBar(pb, l)
+    }
+    close(pb)
+    abbinati <- unique(rbindlist(ris)$set_id)
+    da <- casi[!set_id %in% abbinati]
+    if (!nrow(da)) break
+  }
+  mp <- rbindlist(ris)
+  mp[, ordine := rowid(set_id)]
+  mp[, n_ctrl := .N, by = set_id]
+  mp
+}
+
+# Design: one row per person (cases + controls), with rid = 1..n
+crea_design <- function(mp) {
+  cs <- casi[set_id %in% mp$set_id, list(set_id, person_id, index_date, drug, ch, n_diag, outcome = 1L, ordine = 0L)]
+  ct <- merge(mp[, list(set_id, person_id = control_person_id, ch = ch_control, n_diag = n_diag_control, outcome = 0L, ordine)],
+              casi[, list(set_id, index_date, drug)], by = "set_id")
+  d <- rbind(cs, ct, use.names = TRUE)
+  d <- merge(d, mp[ordine == 1, list(set_id, n_ctrl)], by = "set_id")
+  d <- merge(d, persone[, list(person_id, sex, nascita)], by = "person_id")
+  d[, eta := eta_anni(nascita, index_date)]
+  setorder(d, set_id, ordine)
+  d[, rid := .I]
+  d[]
+}
+cat("OK: matching functions\n")
+```
+
+## 3.1 Main matching 1:1
+
+```{r matching-1a1}
+mp1 <- esegui_matching(K = 1L, "1:1", SEED)
+design1 <- crea_design(mp1)
+cat("\nCases matched 1:1:", uniqueN(mp1$set_id), "of", nrow(casi), "| unmatched:", nrow(casi) - uniqueN(mp1$set_id), "\n")
+cat("OK: matching 1:1\n")
+```
+
+## 3.2 Alternative matching up to 1:4 (giving 1:2 and 1:4)
+
+```{r matching-1a4}
+mp4 <- esegui_matching(K = K_MAX, "1:4", SEED + 1)
+design4 <- crea_design(mp4)
+alt <- data.table(analisi = c("1:1 (principale)", paste0("1:", K_LIST[-1], " (alternativa)")),
+                  casi_abbinati = c(uniqueN(mp1$set_id), sapply(K_LIST[-1], function(k) uniqueN(mp4[n_ctrl >= k, set_id]))),
+                  controlli = c(nrow(mp1), sapply(K_LIST[-1], function(k) nrow(mp4[n_ctrl >= k & ordine <= k]))))
+alt[, pct_casi := round(100 * casi_abbinati / nrow(casi), 1)]
+print(alt); salva_tab(alt, "casi_abbinati_per_rapporto", "matching")
+print(mp4[ordine == 1, .N, by = list(controlli_trovati = n_ctrl)][order(controlli_trovati)])
+cat("OK: alternative matching\n")
+```
+
+## 3.3 Quality checks and descriptives of the matching
+
+```{r qualita-matching}
+# No control exposed before the index date; same sex and age; each control used only once
+qual <- function(d, nome) {
+  ctrl <- d[outcome == 0L]
+  ex <- merge(ctrl[, list(person_id, index_date)], pf[, list(person_id, prima_g = index_date)], by = "person_id", all.x = TRUE)
+  stopifnot(all(is.na(ex$prima_g) | ex$prima_g > ex$index_date))
+  stopifnot(!anyDuplicated(ctrl$person_id))
+  cc <- merge(ctrl[, list(set_id, sex_c = sex, eta_c = eta)], d[outcome == 1L, list(set_id, sex_k = sex, eta_k = eta)], by = "set_id")
+  data.table(matching = nome, controlli = nrow(ctrl), stesso_sesso_pct = round(100 * mean(cc$sex_c == cc$sex_k), 1),
+             stessa_eta_pct = round(100 * mean(cc$eta_c == cc$eta_k), 1),
+             controlli_esposti_dopo_pct = round(100 * mean(!is.na(ex$prima_g)), 1))
+}
+q <- rbind(qual(design1, "1:1"), qual(design4, "1:4 (all controls)"))
+print(q); salva_tab(q, "controlli_qualita", "matching")
+
+smd <- function(a, b) (mean(a) - mean(b)) / sqrt((var(a) + var(b)) / 2)
+sottoinsieme <- function(k) if (k == 1L) design1 else design4[n_ctrl >= k & ordine <= k]
+bil <- rbindlist(lapply(K_LIST, function(k) {
+  s <- sottoinsieme(k)
+  data.table(matching = paste0("1:", k), set = uniqueN(s$set_id), persone = nrow(s),
+             donne_pct = round(100 * mean(s[outcome == 1L, sex] == FEMMINA), 1),
+             eta_casi = round(mean(s[outcome == 1L, eta]), 1), eta_controlli = round(mean(s[outcome == 0L, eta]), 1),
+             charlson_casi = round(mean(s[outcome == 1L, ch]), 3), charlson_controlli = round(mean(s[outcome == 0L, ch]), 3),
+             SMD_charlson = round(smd(s[outcome == 1L, ch], s[outcome == 0L, ch]), 3),
+             charlson_identico_pct = round(100 * mean(merge(s[outcome == 0L, list(set_id, chc = ch)], s[outcome == 1L, list(set_id, chk = ch)], by = "set_id")[, chc == chk]), 1),
+             diagnosi_casi = round(mean(s[outcome == 1L, n_diag]), 1), diagnosi_controlli = round(mean(s[outcome == 0L, n_diag]), 1),
+             SMD_diagnosi = round(smd(s[outcome == 1L, n_diag], s[outcome == 0L, n_diag]), 3))
+}))
+print(bil); salva_tab(bil, "bilanciamento_per_rapporto", "matching")
+
+nm1 <- casi[, list(eleggibili = .N, non_abbinati_1a1 = sum(!set_id %in% mp1$set_id),
+                   meno_di_4_controlli = sum(!set_id %in% mp4[n_ctrl >= 4, set_id])), by = list(charlson = pmin(ch, 10))][order(charlson)]
+nm1[, `:=`(pct_non_abbinati_1a1 = round(100 * non_abbinati_1a1 / eleggibili, 1), pct_meno_di_4 = round(100 * meno_di_4_controlli / eleggibili, 1))]
+print(nm1); salva_tab(nm1, "non_abbinati_per_charlson", "matching")
+
+chd <- rbindlist(lapply(K_LIST, function(k) {
+  s <- sottoinsieme(k)
+  r <- s[, list(N = .N), by = list(gruppo = fifelse(outcome == 1L, "Case", "Control"), chc = pmin(ch, 6))]
+  r[, `:=`(p = N / sum(N), matching = paste0("1:", k)), by = gruppo]
+  r
+}))
+salva_fig(ggplot(chd, aes(factor(chc), p, fill = gruppo)) + geom_col(position = "dodge") + facet_wrap(~ matching) +
+  scale_x_discrete(labels = function(x) ifelse(x == "6", "6+", x)) + scale_fill_manual(values = c(Case = "#B5413A", Control = "#2C5F8A")) +
+  labs(title = "Charlson comorbidity index: matched cases vs controls", subtitle = sprintf("SMD 1:1 = %.3f", bil[matching == "1:1", SMD_charlson]),
+       x = "Charlson comorbidity index", y = "Proportion", fill = NULL) +
+  theme_minimal(base_size = 12) + theme(legend.position = "bottom"), "fig_charlson", "matching", w = 12, h = 5)
+cat("OK: matching quality\n")
+```
+
+
+# 4. Diagnoses before the index date: extraction with the source (LMR, KUHR, NPR)
+
+Diagnoses of cases and controls before the index date, keeping the source (general practitioner, hospital, reimbursement code).
+
+```{r diagnosi-fonti}
+# All diagnoses (LMR included) in the 365 days before the index date and on the index date itself
+estrai_con_fonte <- function(d, nome) {
+  w <- d[, list(rid, person_id, start_d = as.Date(index_date - LOOKBACK), end_d = as.Date(index_date))]
+  ids <- unique(w$person_id); lotti <- split(ids, ceiling(seq_along(ids) / LOTTO))
+  r <- rbindlist(lapply(lotti, function(b) {
+    scrivi_temp(w[person_id %in% b], nome)
+    x <- leggi(sprintf("
+      SELECT f.rid, co.condition_source_value AS src, co.condition_start_date AS dt
+      FROM %s.%s f JOIN %s.condition_occurrence co
+        ON co.person_id = f.person_id AND co.condition_start_date BETWEEN f.start_d AND f.end_d
+      WHERE co.condition_source_value IS NOT NULL", TEMP, nome, SCHEMA))
+    if (!nrow(x)) return(NULL)
+    x[, c("fonte_raw", "feature") := mappa(src)]
+    x[, voc := trimws(sub("^[^|]*\\|([^|]*)\\|.*$", "\\1", src))]
+    x[, cod := toupper(gsub("[^A-Za-z0-9]", "", sub("^.*\\|", "", src)))]
+    x[, codice := fifelse(is.na(feature), paste0(voc, ":", cod), feature)]
+    unique(x[, list(rid = as.integer(rid), fonte_raw, codice, feature, dt = as.IDate(dt))])
+  }))
+  r[, fonte := fifelse(startsWith(toupper(fonte_raw), "LMR"), "LMR",
+               fifelse(grepl("KUHR", toupper(fonte_raw)), "KUHR", fifelse(grepl("NPR", toupper(fonte_raw)), "NPR", "OTHER")))]
+  r <- merge(r, d[, list(rid, index_date)], by = "rid")
+  r[, giorni_prima := as.integer(index_date - dt)]
+  r[, index_date := NULL]
+  r[]
+}
+dg1 <- estrai_con_fonte(design1, "v7_dg1")
+dg4 <- estrai_con_fonte(design4, "v7_dg4")
+print(dg1[, list(righe = .N), by = list(fonte_raw, fonte)][order(-righe)])   # check the classification of the sources
+stopifnot(nrow(dg1) > 0, nrow(dg4) > 0)
+cat("OK: diagnoses with the source\n")
+```
+
+# 5. Most frequent diagnoses in the 30, 90 and 365 days before: LMR, KUHR and NPR, cases vs controls (1:1)
+
+A first look at the codes that are more frequent in cases than in controls, by window and by source.
+
+Nested windows (30 days inside 90, 90 inside 365), index date excluded. For LMR codes the index date is
+added too, because that is where the reimbursement code of the prescription itself is recorded.
+
+```{r top-codici}
+fin_lab <- function(g) paste(g, "days before")
+finestre <- c(setNames(FINESTRE, fin_lab(FINESTRE)))
+N_gr <- design1[, list(N = .N), by = list(drug, outcome)]
+
+prevalenze <- function(dg, d, quale) {
+  rbindlist(lapply(names(quale), function(fn) {
+    lim <- quale[[fn]]
+    x <- if (lim == 0L) dg[giorni_prima == 0L] else dg[giorni_prima >= 1L & giorni_prima <= lim]
+    x <- unique(x[, list(rid, fonte, codice)])
+    x <- merge(x, d[, list(rid, drug, outcome)], by = "rid")
+    x <- x[, list(n = .N), by = list(fonte, drug, outcome, codice)]
+    x[, finestra := fn]
+    x
+  }))
+}
+quale <- c(as.list(finestre), list(`Index date` = 0L))
+pr <- prevalenze(dg1, design1, quale)
+pr <- pr[!(finestra == "Index date" & fonte != "LMR")]
+pr <- merge(pr, N_gr, by = c("drug", "outcome"))
+pr[, pct := 100 * n / N]
+wide <- dcast(pr, fonte + finestra + drug + codice ~ outcome, value.var = c("n", "pct"), fill = 0)
+setnames(wide, c("n_0", "n_1", "pct_0", "pct_1"), c("n_controlli", "n_casi", "pct_controlli", "pct_casi"), skip_absent = TRUE)
+for (cc in c("n_controlli", "n_casi", "pct_controlli", "pct_casi")) if (!cc %in% names(wide)) wide[, (cc) := 0]
+wide[, rapporto := round((pct_casi + 0.01) / (pct_controlli + 0.01), 2)]
+wide <- merge(wide, etichetta(unique(wide$codice), GRUPPI)[, list(codice = feature, gruppo)], by = "codice", all.x = TRUE)
+setorder(wide, fonte, finestra, drug, -pct_casi)
+wide[, rango_casi := seq_len(.N), by = list(fonte, finestra, drug)]
+salva_tab(wide, "prevalenza_codici_tutti", "top_codici")
+
+top <- wide[rango_casi <= 20]
+salva_tab(top, "top20_codici_casi", "top_codici")
+# Codes most over-represented in cases (prevalence in cases at least 0.5%)
+sovra <- wide[pct_casi >= 0.5][order(fonte, finestra, drug, -rapporto)][, head(.SD, 20), by = list(fonte, finestra, drug)]
+salva_tab(sovra, "top20_codici_rapporto_casi_controlli", "top_codici")
+print(dcast(top[finestra == fin_lab(365)], rango_casi ~ fonte + drug, value.var = "codice"))
+
+ord_f <- c(fin_lab(FINESTRE), "Index date")
+for (fo in c("LMR", "KUHR", "NPR")) for (dr in c("gabapentin", "pregabalin")) {
+  tp <- top[fonte == fo & drug == dr]
+  if (!nrow(tp)) next
+  tp[, `:=`(finestra = factor(finestra, ord_f), categoria = fifelse(is.na(gruppo), "Other", tipo_gruppo(gruppo)))]
+  tp[, etich := paste0(codice, "  ")]
+  salva_fig(ggplot(tp, aes(pct_casi, reorder(etich, pct_casi), fill = categoria)) + geom_col() +
+    geom_point(aes(x = pct_controlli), shape = 21, fill = "white", colour = "black", size = 1.8) +
+    facet_wrap(~ finestra, scales = "free", nrow = 1) +
+    labs(title = sprintf("Most frequent %s codes before the first %s prescription", fo, dr),
+         subtitle = "Bars = cases; white dots = matched controls (1:1); windows are nested and exclude the index date",
+         x = "% of persons", y = NULL, fill = NULL) +
+    theme_minimal(base_size = 9) + theme(legend.position = "bottom"),
+    sprintf("fig_top_%s_%s", tolower(fo), dr), "top_codici", w = 16, h = 7)
+}
+
+# Indications (groups of codes) by source and window, cases vs controls
+ind <- rbindlist(lapply(names(quale), function(fn) {
+  lim <- quale[[fn]]
+  x <- if (lim == 0L) dg1[giorni_prima == 0L] else dg1[giorni_prima >= 1L & giorni_prima <= lim]
+  x <- unique(x[!is.na(feature), list(rid, fonte, feature)])
+  if (!nrow(x)) return(NULL)
+  lab <- etichetta(unique(x$feature), GRUPPI)[!is.na(gruppo)]
+  x <- merge(x, lab[, list(feature, gruppo)], by = "feature")
+  x <- unique(x[, list(rid, fonte, gruppo)])
+  x <- merge(x, design1[, list(rid, drug, outcome)], by = "rid")
+  x[, list(n = .N), by = list(fonte, gruppo, drug, outcome)][, finestra := fn]
+}))
+ind <- merge(ind, N_gr, by = c("drug", "outcome"))
+ind[, `:=`(pct = 100 * n / N, chi = fifelse(outcome == 1L, "Cases", "Controls"),
+           tipo = tipo_gruppo(gruppo), nome = nome_breve(gruppo), finestra = factor(finestra, ord_f))]
+ind <- ind[!(finestra == "Index date" & fonte != "LMR")]
+salva_tab(dcast(ind, fonte + finestra + tipo + nome + drug ~ chi, value.var = "pct", fill = 0), "indicazioni_per_fonte_finestra", "top_codici")
+for (fo in c("LMR", "KUHR", "NPR")) {
+  x <- ind[fonte == fo]
+  if (!nrow(x)) next
+  salva_fig(ggplot(x, aes(pct, reorder(nome, pct), fill = chi)) + geom_col(position = "dodge") +
+    facet_grid(tipo ~ drug + finestra, scales = "free_y", space = "free_y") +
+    scale_fill_manual(values = c(Cases = "#B5413A", Controls = "#2C5F8A")) +
+    labs(title = sprintf("Indications recorded in %s before the index date: cases vs matched controls (1:1)", fo),
+         x = "% of persons", y = NULL, fill = NULL) +
+    theme_minimal(base_size = 9) + theme(legend.position = "bottom"),
+    sprintf("fig_indicazioni_%s", tolower(fo)), "top_codici", w = 16, h = 10)
+}
+cat("OK: codes and indications by source and window\n")
+```
+
+
+# 6. Switching between gabapentin and pregabalin (Sankey)
+
+How many people move from one drug to the other during follow-up.
+
+```{r switching}
+ini <- disp[order(person_id, dt), list(t0 = dt[1], primo = farmaco[1]), by = person_id][t0 >= INDEX_MIN]
+ini <- merge(ini, op, by = "person_id")[op_start <= t0 & op_end >= t0]
+ini <- unique(ini, by = "person_id")
+ini[, fu := as.integer(pmin(op_end, D_MAX) - t0)]
+dsw <- merge(disp, ini[, list(person_id, t0, primo)], by = "person_id")
+dsw[, giorno := as.integer(dt - t0)]
+alt <- dsw[farmaco != primo, list(primo_switch = min(giorno)), by = person_id]
+ini <- merge(ini, alt, by = "person_id", all.x = TRUE)
+
+ORIZZONTI <- c(30L, 90L, 180L, 365L); COPERTURA <- 90L
+prop_sw <- rbindlist(lapply(ORIZZONTI, function(h) ini[fu >= h, list(giorni = h, n = .N,
+  switch_n = sum(!is.na(primo_switch) & primo_switch <= h)), by = primo]))
+prop_sw[, pct := round(100 * switch_n / n, 2)]
+print(prop_sw); salva_tab(prop_sw, "switch_proporzioni", "switching")
+
+sk <- ini[fu >= max(ORIZZONTI), list(person_id, Start = fifelse(primo == "gabapentin", "Gabapentin", "Pregabalin"))]
+for (h in ORIZZONTI) {
+  st_h <- dsw[person_id %in% sk$person_id & giorno <= h & giorno > h - COPERTURA,
+              list(g = any(farmaco == "gabapentin"), p = any(farmaco == "pregabalin")), by = person_id]
+  sk <- merge(sk, st_h, by = "person_id", all.x = TRUE)
+  sk[, (paste("Day", h)) := fifelse(g %in% TRUE & p %in% TRUE, "Both",
+                            fifelse(g %in% TRUE, "Gabapentin", fifelse(p %in% TRUE, "Pregabalin", "No current use")))]
+  sk[, c("g", "p") := NULL]
+}
+assi <- c("Start", paste("Day", ORIZZONTI))
+flussi <- sk[, .N, by = assi]
+salva_tab(flussi, "sankey_flussi", "switching")
+for (i in seq_len(length(assi) - 1)) {
+  tr_ <- sk[, .N, by = c(assi[i], assi[i + 1])]
+  setnames(tr_, c("da", "a", "N"))
+  tr_[, pct := round(100 * N / sum(N), 1), by = da]
+  cat("\nTransitions", assi[i], "->", assi[i + 1], "(% by row)\n")
+  print(dcast(tr_, da ~ a, value.var = "pct", fill = 0))
+}
+lev <- c("Gabapentin", "Pregabalin", "Both", "No current use")
+pal_s <- c(Gabapentin = "#2c5f8a", Pregabalin = "#c96a1b", Both = "#7f6aa3", `No current use` = "#cfcac0")
+lunghi <- copy(flussi)[, flusso := .I]
+lunghi <- melt(lunghi, id.vars = c("flusso", "N"), measure.vars = assi, variable.name = "tempo", value.name = "stato")
+lunghi[, `:=`(stato = factor(stato, lev), tempo = factor(as.character(tempo), assi))]
+if (HA[["ggalluvial"]]) {
+  library(ggalluvial)
+  g <- ggplot(lunghi, aes(x = tempo, stratum = stato, alluvium = flusso, y = N, fill = stato)) +
+    geom_flow(alpha = 0.55, colour = NA) + geom_stratum(width = 0.3, colour = "white") +
+    scale_fill_manual(values = pal_s, drop = FALSE) + scale_y_continuous(labels = comma) +
+    labs(title = "Drug switch Sankey plot after the first gabapentinoid prescription",
+         subtitle = sprintf("New users 2019-2023 with >= 365 days of follow-up (n = %s); current use = dispensing in the previous %d days",
+                            format(nrow(sk), big.mark = ","), COPERTURA),
+         x = NULL, y = "Number of persons", fill = NULL) +
+    theme_minimal(base_size = 12) + theme(legend.position = "bottom", panel.grid = element_blank())
+  salva_fig(g, "fig_sankey_switch", "switching", w = 11, h = 7)
+  lunghi[, iniziale := as.character(stato[tempo == "Start"]), by = flusso]
+  g2 <- ggplot(lunghi, aes(x = tempo, stratum = stato, alluvium = flusso, y = N, fill = stato)) +
+    geom_flow(alpha = 0.55, colour = NA) + geom_stratum(width = 0.3, colour = "white") +
+    facet_wrap(~ paste("Started with", tolower(iniziale)), scales = "free_y") + scale_fill_manual(values = pal_s, drop = FALSE) +
+    labs(title = "Drug switch Sankey plot by first gabapentinoid", x = NULL, y = "Number of persons", fill = NULL) +
+    theme_minimal(base_size = 11) + theme(legend.position = "bottom", panel.grid = element_blank())
+  salva_fig(g2, "fig_sankey_switch_per_farmaco", "switching", w = 13, h = 6)
+} else {
+  message("Package ggalluvial not installed: stacked bar chart instead of the Sankey plot")
+  bb <- lunghi[, list(N = sum(N)), by = list(tempo, stato)]
+  salva_fig(ggplot(bb, aes(tempo, N, fill = stato)) + geom_col() + scale_fill_manual(values = pal_s, drop = FALSE) +
+    labs(title = "Gabapentinoid use after the first prescription", x = NULL, y = "Number of persons", fill = NULL) +
+    theme_minimal(base_size = 12), "fig_switch_barre", "switching")
+}
+cat("OK: switching\n")
+```
+
+
+
+# Analysis of the matched sample
+
+From here I work on the 1:1 matched sample. The steps are: diagnoses and drugs in the look-back window,
+matrix of the variables, positive and negative controls, ORs of the controls, training/test split by matched
+set, screening with six penalised methods, causal discovery, DML (post-double selection with conditional
+logistic regression), comparison of LASSO and DML, and triangulation. Every result is saved in `checkpoint/`,
+so after a restart of R the analysis starts again from where it stopped.
+
+# A00. Saving after the matching
+
+```{r v12-00-salva-matching}
+DIR_CK <- file.path(DIR_BASE, "checkpoint")
+DIR_MT <- file.path(DIR_CK, paste0("dopo_matching_", format(Sys.time(), "%Y%m%d_%H%M")))
+dir.create(DIR_MT, showWarnings = FALSE, recursive = TRUE)
+da_salvare <- setdiff(ls(), c("con", "cdm", "pb"))
+save(list = da_salvare, file = file.path(DIR_MT, "ambiente_completo.RData"))
+for (nome in intersect(c("design1", "dg1", "cm1", "CONTROLLI"), da_salvare))
+  saveRDS(get(nome), file.path(DIR_MT, paste0(nome, ".rds")))
+cat("Environment after the matching saved in", DIR_MT, "\n")
+```
+
+# A0. Setup
+
+```{r v12-0-setup}
+pkgs <- c("data.table", "Matrix", "glmnet", "ggplot2", "bnlearn", "DBI", "survival")
+for (p in pkgs) {
+  if (requireNamespace(p, quietly = TRUE)) suppressPackageStartupMessages(library(p, character.only = TRUE))
+  else message("Package not installed, skipped: ", p)
+}
+HA_BNLEARN <- requireNamespace("bnlearn", quietly = TRUE)
+HA_PCALG   <- requireNamespace("pcalg",   quietly = TRUE)
+HA_SLOPE   <- requireNamespace("SLOPE",   quietly = TRUE)
+HA_L0      <- requireNamespace("L0Learn", quietly = TRUE)
+HA_FLARE   <- requireNamespace("flare",   quietly = TRUE)
+HA_DOUBLEML <- all(vapply(c("DoubleML", "mlr3", "mlr3learners"), requireNamespace, logical(1), quietly = TRUE))
+
+## ---- parameters ----
+SEED          <- 2026L
+LOOKBACK      <- 365L     # look-back window for diagnoses and previous drugs
+FIN_CONC      <- 90L      # "concurrent" comedication: dispensed in the 90 days before the index date
+MIN_PERSONE   <- 200L     # threshold to BUILD X (drugs and adjustment covariates)
+SOGLIA_DIAG   <- 0.01     # CANDIDATE diagnoses: prevalence >= 1% in the matched sample;
+                          # control and off-label codes always enter
+USA_FARMACI_SCREENING <- FALSE  # FALSE = screening on diagnoses only (main analysis); TRUE = sensitivity
+USA_NEG_ESTESI <- FALSE   # FALSE = protocol negative controls; TRUE = extended list (sensitivity)
+ALPHA_EN      <- c(0.1, 0.25, 0.5, 0.75, 0.9)   # alpha grid for the Elastic Net (chosen by CV)
+K_CONFRONTO   <- c(10L, 20L, 50L, 100L)         # comparison of the methods at the SAME number of variables
+RAGGRUPPA_ICD <- FALSE    # FALSE = 4-character ICD-10 (main); TRUE = 3 characters (sensitivity)
+LIVELLO_ATC   <- "ATC 3rd" # ATC level of the comedication (e.g. M01A)
+QUOTA_SCOPERTA <- 0.5     # share of matched sets for discovery; the rest for the DML estimation
+N_FOLD        <- 5L       # CV folds of the screening (by matched set)
+N_STAR        <- 150L     # number of variables kept for Ridge and SLOPE
+N_SET_LENTI   <- 20000L; N_SET_TUNE <- 10000L; N_SET_DANTZ <- 5000L   # matched sets (not rows) for SLOPE, L0, Dantzig
+MAX_VAR_DISC  <- 120L     # variables (besides the controls) passed to causal discovery
+B_STAB        <- 20L      # subsamples for the stability of local discovery
+N_SET_STAB    <- 15000L   # matched sets in each subsample
+ALPHA_LOCAL   <- 0.001    # strict alpha: n is very large
+MAX_SX        <- 3L       # maximum size of the conditioning sets
+SOGLIA_STAB   <- 0.6      # minimum frequency for a "stable neighbour"
+MAX_VAR_FCI   <- 25L; N_FCI <- 15000L; ALPHA_FCI <- 0.001; M_MAX_FCI <- 3L
+MAX_CAND      <- 120L     # candidates estimated with DML
+N_SET_STIMA   <- 40000L   # matched sets used for the DML estimation (about half of the estimation part)
+K_CROSS       <- 3L       # cross-fitting folds
+TRIM          <- 0.01     # propensity score trimming threshold (positivity)
+MIN_ESPOSTI   <- 50L      # minimum number exposed to the diagnosis in the estimation part
+## A0 = adjust only for base variables + diagnoses (no drugs)  -> TOTAL effect of the diagnosis
+## A  = + previous drugs (91-365 days)
+## B  = + previous drugs and concurrent comedication (1-90 days) -> DIRECT effect
+VERSIONI      <- c("A0_senza_farmaci", "B_con_comedicazioni")   # add "A_senza_comedicazioni" for the intermediate version too
+FINESTRE_OR   <- c(30L, 90L, 365L)   # windows for the ORs of the controls
+B_MULT        <- 1000L    # multiplier bootstrap for the simultaneous CIs
+RIFAI         <- FALSE
+
+DIR_CK  <- file.path(DIR_BASE, "checkpoint")
+DIR_OUT <- file.path(DIR_CK, "pipeline_v12"); dir.create(DIR_OUT, showWarnings = FALSE, recursive = TRUE)
+DIR_DML <- file.path(DIR_OUT, "dml");        dir.create(DIR_DML, showWarnings = FALSE)
+
+salva  <- function(obj, nome) saveRDS(obj, file.path(DIR_OUT, paste0(nome, ".rds")))
+esiste <- function(nome) !RIFAI && file.exists(file.path(DIR_OUT, paste0(nome, ".rds")))
+carica <- function(nome) readRDS(file.path(DIR_OUT, paste0(nome, ".rds")))
+csv    <- function(tab, nome) fwrite(as.data.table(tab), file.path(DIR_OUT, paste0(nome, ".csv")))
+GRAFICI <- list()     # every saved plot also goes here, for the final PDF with all plots
+png_g  <- function(g, nome, w = 9, h = 6) {
+  GRAFICI[[nome]] <<- g
+  ggsave(file.path(DIR_OUT, paste0(nome, ".png")), g, width = w, height = h, dpi = 200, limitsize = FALSE)
+}
+minuti <- function(t0) round(as.numeric(difftime(Sys.time(), t0, units = "mins")), 1)
+
+recupera <- function(nome) {
+  if (exists(nome, envir = .GlobalEnv)) return(invisible(TRUE))
+  f <- list.files(DIR_CK, pattern = paste0("^", nome, "\\.rds$"), recursive = TRUE, full.names = TRUE)
+  if (length(f)) { f <- f[order(file.mtime(f), decreasing = TRUE)]
+    assign(nome, readRDS(f[1]), envir = .GlobalEnv); cat("Recovered", nome, "from", f[1], "\n"); return(invisible(TRUE)) }
+  rd <- list.files(DIR_CK, pattern = "ambiente_completo\\.RData$", recursive = TRUE, full.names = TRUE)
+  for (r in rd[order(file.mtime(rd), decreasing = TRUE)]) {
+    tmp <- new.env(); load(r, envir = tmp)
+    if (exists(nome, envir = tmp, inherits = FALSE)) {
+      assign(nome, get(nome, envir = tmp), envir = .GlobalEnv); rm(tmp); gc()
+      cat("Recovered", nome, "from", r, "\n"); return(invisible(TRUE)) }
+    rm(tmp); gc()
+  }
+  message("Not found in the saved files: ", nome); invisible(FALSE)
+}
+for (nome in c("design1", "CONTROLLI")) recupera(nome)
+stopifnot("design1 is missing: run the matching chunks again" = exists("design1"),
+          "CONTROLLI is missing: run the parameters/controls chunk again" = exists("CONTROLLI"))
+setDT(design1)
+
+## if the session restarted: reload the results already saved by the later steps
+for (nm in c("tier", "lab", "coefs", "riass", "sel_tab", "or_controlli", "dml_fin", "conf"))
+  if (esiste(nm) || (nm == "dml_fin" && esiste("dml"))) assign(nm, carica(if (nm == "dml_fin") "dml" else nm))
+if (esiste("stab_v2")) stab <- carica("stab_v2"); if (esiste("cd_v2")) cd <- carica("cd_v2"); if (esiste("fci_tab_v2")) fci_tab <- carica("fci_tab_v2")
+if (exists("lab")) { pos <- lab[tipo == "positivo", feature]; neg <- lab[tipo == "negativo", feature] }
+if (esiste("split")) { sp <- carica("split"); disc <- sp$disc; est <- sp$est; fold <- sp$fold }
+if (esiste("piano_dml")) { pd <- carica("piano_dml"); list2env(pd, environment()) }
+cat("OK setup | design1:", nrow(design1), "rows | DoubleML available:", HA_DOUBLEML, "\n")
+cat("After a restart: run this chunk, then v12-1, v12-2 and v12-2b (they reload in a few seconds), then the chunk where you were.\n")
+```
+
+# A0b. Analysis plan parameters (fixed as in the protocol / thesis, sections 3.5-4.8)
+
+```{r v12-0b-parametri-piano}
+## ---- Phase 0: data ----
+SOGLIA_DIAG   <- 0.01    # candidates: diagnoses with prevalence >= 1% (thesis 3.5); control codes always enter
+QUOTA_TRAIN   <- 0.70    # matched sets: 70% training (selection), 30% test (final estimates) (thesis 4.3)
+N_FOLD        <- 10L     # cross-validation folds, assigned by matched set (thesis 4.3)
+## ---- Phase 2: screening ----
+ALPHA_EN      <- 0.5     # Elastic Net (thesis 4.3)
+Q_SLOPE       <- 0.10    # SLOPE, target FDR (thesis 4.3)
+N_STAR        <- 150L    # Ridge does not select: the top 150 by coefficient count as "selected"
+N_SET_LENTI   <- 30000L  # training sets used for SLOPE, L0 and Dantzig (subsample by set)
+K_PREC        <- 10L; K_REC <- 20L   # precision@10 (main metric) and recall@20 (thesis 4.4)
+## ---- Phase 3: causal discovery ----
+MIN_OCC_CD    <- 100L    # diagnoses with at least 100 occurrences in training (thesis 4.5)
+N_FARMACI_CD  <- 20L     # ATC classes most associated with starting, as nodes (supervisor's advice)
+N_SET_CD      <- 30000L  # training sets used for discovery
+B_BOOT        <- 30L     # bootstrap of the network (arc strength)
+SOGLIA_FORZA  <- 0.5     # arc present if in >= 50% of the bootstraps
+ALPHA_CD      <- 0.001   # alpha of the tests (PC-stable, HITON-PC, RFCI): n very large
+## ---- Phase 4: DML ----
+AGGIUSTA_CONTATTI_DML <- TRUE   # thesis 4.6: post-double selection "plus healthcare-contact intensity"
+VERSIONI_DML  <- c("A_diagnosi", "B_con_comedicazioni")  # B = + drugs dispensed in the 90 days before
+MAX_CAND_DML  <- 150L
+K_PLR         <- 5L      # cross-fitting of the partially linear estimator (robustness)
+FARE_PLR      <- TRUE
+B_CONF        <- 1000L   # bootstrap of the LASSO vs DML comparison
+cat("Plan parameters loaded\n")
+```
+
+
+# A1. Diagnoses and comedication in the windows
+
+Diagnoses and drugs in the look-back window for every person in the matched sample.
+
+```{r v12-1-coorte-finestre}
+## ---- 1a) variables of design1 ----
+if (!"caso" %in% names(design1)) design1[, caso := as.integer(outcome == 1 | outcome == TRUE)]
+if (!"eta" %in% names(design1)) design1[, eta := as.numeric(as.IDate(index_date) - as.IDate(nascita)) / 365.25]
+design1[, femmina := as.integer(sex == 8532L)]
+design1[, anno := as.integer(format(as.IDate(index_date), "%Y"))]
+## drug of the matched set (the case's drug): needed for the ORs by drug
+col_drug <- intersect(c("drug", "farmaco", "molecola", "drug_name"), names(design1))[1]
+if (!is.na(col_drug)) {
+  design1[, mol := { m <- get(col_drug)[caso == 1]; if (length(m)) as.character(m[1]) else NA_character_ }, by = set_id]
+  design1[, preg := as.integer(grepl("preg|lyrica|n03ax16", tolower(mol)))]
+  print(design1[caso == 1, .N, by = mol])
+} else { warning("Drug column not found in design1: no ORs by drug."); design1[, preg := NA_integer_] }
+if (!"ch" %in% names(design1)) { warning("Charlson (ch) missing: set to 0."); design1[, ch := 0] }
+if (!"rid" %in% names(design1)) { setorder(design1, set_id, -caso); design1[, rid := seq_len(.N)] }
+setorder(design1, rid)
+stopifnot("design1$rid must be 1..n" = identical(design1$rid, seq_len(nrow(design1))))
+
+apri_tmp <- function() {
+  if (!exists("con") || !DBI::dbIsValid(con))
+    stop("The database connection 'con' is needed: run the connection chunk and then this chunk.")
+  stopifnot("SCHEMA is missing: run the connection chunk" = exists("SCHEMA"))
+  pers <- unique(design1[, list(rid, person_id, index_date = as.Date(index_date))])
+  DBI::dbWriteTable(con, "tmp_design_rid", as.data.frame(pers), temporary = TRUE, overwrite = TRUE)
+}
+
+## ---- 1b) diagnoses in the look-back (dg1) ----
+if (esiste("dg1")) dg1 <- carica("dg1")
+if (!exists("dg1")) recupera("dg1")
+if (exists("dg1") && !all(c("rid", "feature") %in% names(dg1))) rm(dg1)
+if (!exists("dg1")) {
+  t0 <- Sys.time(); apri_tmp()
+  dg1 <- as.data.table(DBI::dbGetQuery(con, sprintf("
+    SELECT p.rid, co.condition_start_date AS dt, LEFT(co.condition_source_value, 3) AS fonte,
+           c.vocabulary_id AS vocab, c.concept_code AS codice
+    FROM tmp_design_rid p
+    JOIN %1$s.condition_occurrence co ON co.person_id = p.person_id
+    JOIN %1$s.concept c ON c.concept_id = co.condition_source_concept_id
+    WHERE co.condition_start_date < p.index_date AND co.condition_start_date >= p.index_date - %2$d",
+    SCHEMA, LOOKBACK)))
+  dg1[, feature := paste0(gsub("[^A-Za-z0-9]", "", vocab), "_", gsub(".", "", codice, fixed = TRUE))]
+  dg1[, `:=`(vocab = NULL, codice = NULL)]
+  cat("dg1 extracted:", nrow(dg1), "rows in", minuti(t0), "min\n")
+}
+setDT(dg1)
+if (!"giorni_prima" %in% names(dg1)) {
+  dg1 <- merge(dg1, design1[, list(rid, index_date)], by = "rid")
+  dg1[, giorni_prima := as.integer(as.IDate(index_date) - as.IDate(dt))][, index_date := NULL]
+}
+salva(dg1, "dg1")
+
+if (!"n_diag" %in% names(design1)) {
+  dn <- if ("fonte" %in% names(dg1)) dg1[fonte != "LMR"] else dg1
+  nd <- dn[giorni_prima >= 1 & giorni_prima <= LOOKBACK, .N, by = rid]; rm(dn)
+  design1[nd, on = "rid", n_diag := i.N][is.na(n_diag), n_diag := 0L]
+}
+design1[, contatti := as.numeric(n_diag)]
+salva(design1, "design1")
+
+## ---- 1c) comedication (cm1): drugs dispensed in the look-back, by ATC group ----
+## Previous = 91-365 days before (tier T1); concurrent = 1-90 days before (tier T2, like the exposure).
+## Gabapentin and pregabalin themselves are excluded.
+if (esiste("cm1")) cm1 <- carica("cm1")
+if (!exists("cm1")) recupera("cm1")
+if (!exists("cm1")) {
+  t0 <- Sys.time(); apri_tmp()
+  gaba <- if (exists("GABAPENTIN_ID")) GABAPENTIN_ID else 797399
+  preg <- if (exists("PREGABALIN_ID")) PREGABALIN_ID else 734354
+  sql_atc <- sprintf("
+    SELECT DISTINCT p.rid, de.drug_exposure_start_date AS dt, a.concept_code AS atc
+    FROM tmp_design_rid p
+    JOIN %1$s.drug_exposure de ON de.person_id = p.person_id
+    JOIN %1$s.concept_ancestor ca ON ca.descendant_concept_id = de.drug_concept_id
+    JOIN %1$s.concept a ON a.concept_id = ca.ancestor_concept_id
+         AND a.vocabulary_id = 'ATC' AND a.concept_class_id = '%3$s'
+    WHERE de.drug_exposure_start_date < p.index_date
+      AND de.drug_exposure_start_date >= p.index_date - %2$d
+      AND de.drug_concept_id NOT IN (SELECT descendant_concept_id FROM %1$s.concept_ancestor
+                                     WHERE ancestor_concept_id IN (%4$d, %5$d))",
+    SCHEMA, LOOKBACK, LIVELLO_ATC, as.integer(gaba), as.integer(preg))
+  cm1 <- tryCatch(as.data.table(DBI::dbGetQuery(con, sql_atc)), error = function(e) {
+    message("ATC hierarchy not available (", conditionMessage(e), "): using drug_source_value as ATC.")
+    nc <- c("ATC 1st" = 1, "ATC 2nd" = 3, "ATC 3rd" = 4, "ATC 4th" = 5, "ATC 5th" = 7)[[LIVELLO_ATC]]
+    tryCatch(as.data.table(DBI::dbGetQuery(con, sprintf("
+      SELECT DISTINCT p.rid, de.drug_exposure_start_date AS dt, LEFT(de.drug_source_value, %3$d) AS atc
+      FROM tmp_design_rid p JOIN %1$s.drug_exposure de ON de.person_id = p.person_id
+      WHERE de.drug_exposure_start_date < p.index_date AND de.drug_exposure_start_date >= p.index_date - %2$d
+        AND de.drug_source_value NOT LIKE 'N03AX12%%' AND de.drug_source_value NOT LIKE 'N03AX16%%'",
+      SCHEMA, LOOKBACK, nc))), error = function(e2) { message("Comedication not extracted: ", conditionMessage(e2)); NULL })
+  })
+  if (!is.null(cm1)) {
+    cm1 <- merge(cm1, design1[, list(rid, index_date)], by = "rid")
+    cm1[, giorni_prima := as.integer(as.IDate(index_date) - as.IDate(dt))][, index_date := NULL]
+    cm1 <- cm1[grepl("^[A-Z][0-9]{2}", atc)]
+    cat("cm1 extracted:", nrow(cm1), "rows in", minuti(t0), "min\n")
+  } else cm1 <- data.table(rid = integer(), atc = character(), giorni_prima = integer())
+}
+setDT(cm1); salva(cm1, "cm1")
+try(DBI::dbRemoveTable(con, "tmp_design_rid"), silent = TRUE)
+```
+
+# A2. Matrix X with time tiers
+
+Persons x variables matrix (sparse), with the variables split by period before the index date.
+
+```{r v12-2-matrice}
+if (esiste("X")) { X <- carica("X"); tier <- carica("tier") } else {
+  t0 <- Sys.time()
+  ## diagnoses (T1): NPR + KUHR only, grouped along the hierarchy
+  dd <- if ("fonte" %in% names(dg1)) dg1[fonte != "LMR"] else copy(dg1)
+  dd <- dd[!is.na(feature) & giorni_prima >= 1L & giorni_prima <= LOOKBACK, list(rid, feature)]
+  dd[, feature := gsub(".", "", feature, fixed = TRUE)]
+  if (RAGGRUPPA_ICD) dd[grepl("^ICD10_", feature), feature := substr(feature, 1, 9)]   # ICD10_G632 -> ICD10_G63
+  ## comedication: previous (T1) and concurrent (T2)
+  mm <- rbind(cm1[giorni_prima > FIN_CONC & giorni_prima <= LOOKBACK, list(rid, feature = paste0("ATCprec_", atc))],
+              cm1[giorni_prima >= 1 & giorni_prima <= FIN_CONC,       list(rid, feature = paste0("ATCconc_", atc))])
+  tutto <- unique(rbind(dd, mm))
+  freq  <- tutto[, .N, by = feature][N >= MIN_PERSONE]
+  tutto <- tutto[feature %in% freq$feature]
+  cod   <- sort(unique(tutto$feature))
+  X <- sparseMatrix(i = tutto$rid, j = match(tutto$feature, cod), x = 1,
+                    dims = c(nrow(design1), length(cod)), dimnames = list(NULL, cod))
+  tier <- setNames(ifelse(startsWith(cod, "ATCconc_"), "T2", "T1"), cod)
+  salva(X, "X"); salva(tier, "tier"); rm(dd, mm, tutto); gc()
+  cat("X built in", minuti(t0), "min\n")
+}
+y <- design1$caso
+cat("X:", nrow(X), "persons x", ncol(X), "variables | diagnoses:", sum(!grepl("^ATC", colnames(X))),
+    "| previous drugs:", sum(startsWith(colnames(X), "ATCprec_")),
+    "| concurrent comedication:", sum(tier == "T2"), "\n")
+
+## base variables (T0): matching factors and general severity, always adjusted for and never penalised
+W0 <- cbind(eta_z = as.numeric(scale(design1$eta)), femmina = design1$femmina,
+            charlson = as.numeric(design1$ch), log_contatti = log1p(design1$contatti),
+            model.matrix(~ factor(anno), design1)[, -1, drop = FALSE])
+colnames(W0) <- make.names(colnames(W0))
+```
+
+# A2b. List of the controls and check
+
+Positive controls (known indications), negative controls (no expected link) and known off-label uses.
+
+```{r v12-2b-controlli-elenco}
+## ===== CONTROLS: protocol list (main analysis); extended negatives only if USA_NEG_ESTESI = TRUE =====
+CONTROLLI <- list(
+  ## MAIN positives = approved indications
+  POS_neuropatia       = c("ICD10_G632", "ICD10_G62", "ICPC2_N94"),
+  POS_nevralgia_zoster = c("ICD10_G530", "ICD10_B022", "ICPC2_S70"),
+  POS_ansia_GAD        = c("ICD10_F411", "ICPC2_P74"),
+  POS_epilessia        = c("ICD10_G40",  "ICPC2_N88"),
+  ## protocol negatives
+  NEG_cataratta        = c("ICD10_H25", "ICD10_H26", "ICPC2_F92"),
+  NEG_otite            = c("ICD10_H65", "ICD10_H66", "ICPC2_H71", "ICPC2_H72"),
+  NEG_congiuntivite    = c("ICD10_H10", "ICPC2_F70"),
+  NEG_verruche         = c("ICD10_B07", "ICPC2_S03"),
+  NEG_infezione_resp   = c("ICD10_J06", "ICPC2_R74"),
+  NULL
+)
+NEG_ESTESI <- list(
+  ## ADDED negatives (sensitivity analysis): frequent conditions unrelated to pain, neurology or psychiatry
+  NEG_rinite_allergica = c("ICD10_J30", "ICPC2_R97"),
+  NEG_dermatite        = c("ICD10_L23", "ICD10_L24", "ICD10_L25", "ICPC2_S88"),
+  NEG_otite_esterna    = c("ICD10_H60", "ICPC2_H70"),
+  NEG_cerume           = c("ICD10_H612", "ICPC2_H81"),
+  NEG_micosi_cute      = c("ICD10_B35", "ICD10_B36", "ICPC2_S74"),
+  NEG_acne             = c("ICD10_L70", "ICPC2_S96"),
+  NEG_vizi_refrattivi  = c("ICD10_H52", "ICPC2_F91"),
+  NEG_vene_varicose    = c("ICD10_I83", "ICPC2_K95")
+)
+CONTROLLI <- Filter(Negate(is.null), CONTROLLI)
+if (USA_NEG_ESTESI) CONTROLLI <- c(CONTROLLI, NEG_ESTESI)
+cat("Control groups used:", paste(names(CONTROLLI), collapse = ", "), "\n")
+## SECONDARY positives = known off-label uses: they enter the ORs (section A4) but NOT the main metrics
+OFFLABEL_DESCRITTIVI <- FALSE   # TRUE = off-label uses appear only in the descriptive ORs (not in the metrics)
+CONTROLLI_OFFLABEL <- list(
+  OFF_radicolopatia_sciatica = c("ICD10_M541", "ICD10_M544", "ICD10_M511", "ICPC2_L86"),
+  OFF_fibromialgia           = c("ICD10_M797"),
+  OFF_nevralgia_trigemino    = c("ICD10_G500", "ICPC2_N92"),
+  OFF_gambe_senza_riposo     = c("ICD10_G258", "ICPC2_N04")
+)
+if (!OFFLABEL_DESCRITTIVI) CONTROLLI_OFFLABEL <- list()
+USA_OFFLABEL <- FALSE        # TRUE = counts them as positives in the metrics too (sensitivity)
+if (USA_OFFLABEL) CONTROLLI <- c(CONTROLLI, setNames(CONTROLLI_OFFLABEL, sub("^OFF", "POS", names(CONTROLLI_OFFLABEL))))
+salva(CONTROLLI, "CONTROLLI")
+
+## ---- check: is every code in dg1? is it a column of X? ----
+TUTTI_CTRL <- c(CONTROLLI, if (!USA_OFFLABEL) CONTROLLI_OFFLABEL)
+cod <- data.table(gruppo = rep(names(TUTTI_CTRL), lengths(TUTTI_CTRL)), codice = unlist(TUTTI_CTRL))
+cod[, tipo := fcase(startsWith(gruppo, "POS"), "positivo", startsWith(gruppo, "NEG"), "negativo", default = "off-label")]
+dgf <- unique((if ("fonte" %in% names(dg1)) dg1[fonte != "LMR"] else dg1)[
+  giorni_prima >= 1 & giorni_prima <= LOOKBACK, list(rid, f = gsub(".", "", feature, fixed = TRUE), gp = giorni_prima)])
+cod[, persone_in_dg1 := vapply(codice, function(k) uniqueN(dgf[startsWith(f, k), rid]), integer(1))]
+cod[, in_X := vapply(codice, function(k) any(startsWith(colnames(X), k) | startsWith(k, colnames(X))), logical(1))]
+print(cod)
+cat("\nGroups without any code in X:", paste(cod[, list(ok = any(in_X)), by = gruppo][ok == FALSE, gruppo], collapse = ", "), "\n")
+cat("Codes in X -> positives:", cod[tipo == "positivo" & in_X == TRUE, .N], "| negatives:", cod[tipo == "negativo" & in_X == TRUE, .N],
+    "| off-label:", cod[tipo == "off-label" & in_X == TRUE, .N], "\n")
+csv(cod, "verifica_controlli")
+```
+
+# A3. Labels of the controls in X
+
+```{r v12-3-controlli}
+appiattisci <- function(o, percorso = character(0)) {
+  if (is.data.frame(o)) {
+    o <- as.data.frame(o, stringsAsFactors = FALSE)
+    is_pat <- vapply(o, function(v) any(grepl("ICD|ICPC|\\^|\\$|[A-Z][0-9]{2}", unlist(v))), logical(1))
+    col_pat <- names(o)[is_pat][1]
+    altre <- setdiff(names(o)[vapply(o, function(v) is.character(v) || is.factor(v), logical(1))], col_pat)
+    rbindlist(lapply(seq_len(nrow(o)), function(i) data.table(
+      pattern = as.character(unlist(o[[col_pat]][i])),
+      percorso = paste(c(percorso, vapply(altre, function(a) as.character(o[[a]][i]), "")), collapse = " / "))))
+  } else if (is.list(o)) {
+    nm <- names(o); if (is.null(nm)) nm <- rep("", length(o))
+    rbindlist(lapply(seq_along(o), function(i) appiattisci(o[[i]], c(percorso, nm[i]))))
+  } else data.table(pattern = as.character(unlist(o)), percorso = paste(percorso, collapse = " / "))
+}
+ctrl_tab <- unique(appiattisci(CONTROLLI)[!is.na(pattern) & pattern != ""])
+## compound patterns ("A|B") split into simple patterns
+ctrl_tab <- unique(ctrl_tab[, list(pattern = trimws(unlist(strsplit(pattern, "|", fixed = TRUE)))), by = percorso])
+ctrl_tab[, tipo   := fifelse(grepl("neg", percorso, ignore.case = TRUE), "negativo", "positivo")]
+ctrl_tab[, gruppo := sub("^(positiv[a-z]*|negativ[a-z]*|pos|neg)\\s*/\\s*", "", percorso, ignore.case = TRUE)]
+ctrl_tab[gruppo == "", gruppo := tipo]
+
+## matching that respects the vocabulary (ICD10 N94 != ICPC2 N94) and the 3-character grouping
+feat  <- colnames(X)
+f_voc <- toupper(gsub("[^A-Za-z0-9]", "", sub("_.*$", "", feat)))
+f_cod <- toupper(sub("^[^_]*_", "", feat))
+lab <- data.table(feature = feat, tipo = NA_character_, gruppo = NA_character_)
+for (i in seq_len(nrow(ctrl_tab))) {
+  p <- gsub("[\\^\\$]", "", ctrl_tab$pattern[i]); esatto <- grepl("\\$$", ctrl_tab$pattern[i])
+  p_voc <- if (grepl("_", p)) toupper(gsub("[^A-Za-z0-9]", "", sub("_.*$", "", p))) else NA_character_
+  p_cod <- toupper(gsub(".", "", sub("^[^_]*_", "", p), fixed = TRUE))
+  ok_voc <- is.na(p_voc) | f_voc == p_voc
+  avanti <- tryCatch(grepl(paste0("^", p_cod, if (esatto) "$" else ""), f_cod), error = function(e) startsWith(f_cod, p_cod))
+  indietro <- !grepl("[][]", p_cod) & startsWith(p_cod, f_cod) & nchar(f_cod) >= 3   # grouped column (G63) that contains the code (G632)
+  hit <- ok_voc & !grepl("^ATC", feat) & (avanti | (!esatto & indietro))
+  lab[hit & is.na(tipo), `:=`(tipo = ctrl_tab$tipo[i], gruppo = ctrl_tab$gruppo[i])]
+}
+pos <- lab[tipo == "positivo", feature]; neg <- lab[tipo == "negativo", feature]
+cat("Positives in X:", length(pos), "| negatives in X:", length(neg), "\n")
+print(lab[!is.na(tipo)][order(tipo, gruppo)])
+if (!length(pos) || !length(neg)) { print(head(colnames(X), 30)); print(ctrl_tab)
+  stop("Controls not found in X: check the two lists above.") }
+## off-label (secondary positives): separate label, used for the DML candidates and to read the results
+lab_off <- data.table(feature = feat, tipo = NA_character_)
+for (g in names(CONTROLLI_OFFLABEL)) for (k in CONTROLLI_OFFLABEL[[g]]) {
+  kc <- toupper(sub("^[^_]*_", "", k)); kv <- toupper(sub("_.*$", "", k))
+  lab_off[f_voc == kv & !grepl("^ATC", feat) & (startsWith(f_cod, kc) | (startsWith(kc, f_cod) & nchar(f_cod) >= 3)) & is.na(tipo),
+          tipo := g]
+}
+cat("Off-label codes in X:", sum(!is.na(lab_off$tipo)), "\n")
+salva(lab, "lab"); salva(lab_off, "lab_off"); csv(lab[!is.na(tipo)], "controlli_in_X")
+```
+
+# A3b. Candidate space of the screening
+
+```{r v12-3b-candidati-screening}
+## X contains diagnoses (>= 200 persons) and drugs: they are nodes/covariates for causal discovery and DML.
+## The CANDIDATE diagnoses of the screening are those with prevalence >= SOGLIA_DIAG,
+## plus all control and off-label codes, even if rarer.
+prev   <- Matrix::colSums(X) / nrow(X)
+is_atc <- grepl("^ATC", colnames(X))
+codici_ctrl <- c(lab[!is.na(tipo), feature], lab_off[!is.na(tipo), feature])
+diag_cols <- colnames(X)[!is_atc & (prev >= SOGLIA_DIAG | colnames(X) %in% codici_ctrl)]
+scr_cols  <- if (USA_FARMACI_SCREENING) c(diag_cols, colnames(X)[is_atc & prev >= SOGLIA_DIAG]) else diag_cols
+cat("Candidate diagnoses:", length(diag_cols), "(of which controls/off-label below the threshold:",
+    sum(prev[diag_cols] < SOGLIA_DIAG), ") | variables in the screening:", length(scr_cols), "\n")
+cat("Controls among the candidates -> positives:", sum(pos %in% scr_cols), "| negatives:", sum(neg %in% scr_cols), "\n")
+salva(list(diag_cols = diag_cols, scr_cols = scr_cols), "spazio_candidati")
+```
+
+# A4. ORs and PRs for all controls (positive, negative, off-label)
+
+```{r v12-4-or-controlli}
+## ===== OR and PR for ALL controls (positive, negative, off-label) =====
+## For each control group and each of its codes, in the windows 30/90/365 days before the index date:
+##  - PR  = prevalence in cases / prevalence in controls, Katz 95% CI
+##  - crude OR and OR adjusted for healthcare contacts (conditional logistic regression on the matched sets)
+##  - OR by drug (gabapentin vs pregabalin) with an interaction term
+library(survival)
+v1 <- data.table(gruppo = names(TUTTI_CTRL), voce = names(TUTTI_CTRL), livello = "gruppo"); v1[, codici := unname(TUTTI_CTRL)]
+v2 <- data.table(gruppo = cod$gruppo, voce = cod$codice, livello = "codice"); v2[, codici := as.list(cod$codice)]
+voci <- rbind(v1, v2)
+voci[, tipo := fcase(startsWith(gruppo, "POS"), "positivo", startsWith(gruppo, "NEG"), "negativo", default = "off-label")]
+
+indicatore <- function(codici, w) {
+  r <- dgf[gp <= w & Reduce(`|`, lapply(codici, function(k) startsWith(f, k))), unique(rid)]
+  x <- integer(nrow(design1)); x[r] <- 1L; x
+}
+lc <- log1p(design1$contatti); cs <- design1$caso; st <- design1$set_id; pg <- design1$preg
+ci_tab <- function(b, se) c(exp(b), exp(b - 1.96 * se), exp(b + 1.96 * se))
+stima_or <- function(x) {
+  a <- sum(x[cs == 1]); c0 <- sum(x[cs == 0]); n1 <- sum(cs == 1); n0 <- sum(cs == 0)
+  out <- data.table(casi_esp = a, pct_casi = round(100 * a / n1, 2), ctrl_esp = c0, pct_ctrl = round(100 * c0 / n0, 2))
+  if (a < 5 || c0 < 5) return(out)
+  lpr <- log((a / n1) / (c0 / n0)); se_pr <- sqrt((1 - a / n1) / a + (1 - c0 / n0) / c0)
+  out[, c("PR", "PR_low", "PR_up") := as.list(ci_tab(lpr, se_pr))]
+  m1 <- tryCatch(clogit(cs ~ x + strata(st), method = "approximate"), error = function(e) NULL)
+  m2 <- tryCatch(clogit(cs ~ x + lc + strata(st), method = "approximate"), error = function(e) NULL)
+  if (!is.null(m1)) out[, c("OR", "OR_low", "OR_up") := as.list(ci_tab(coef(m1)["x"], sqrt(vcov(m1)["x", "x"])))]
+  if (!is.null(m2)) out[, c("ORadj", "ORadj_low", "ORadj_up") := as.list(ci_tab(coef(m2)["x"], sqrt(vcov(m2)["x", "x"])))]
+  if (!all(is.na(pg)) && sum(x[cs == 1 & pg == 1]) >= 5) {
+    xp <- x * pg
+    m3 <- tryCatch(clogit(cs ~ x + xp + lc + strata(st), method = "approximate"), error = function(e) NULL)
+    if (!is.null(m3)) {
+      b <- coef(m3); V <- vcov(m3)
+      out[, c("OR_gaba", "OR_gaba_low", "OR_gaba_up") := as.list(ci_tab(b["x"], sqrt(V["x", "x"])))]
+      out[, c("OR_preg", "OR_preg_low", "OR_preg_up") := as.list(ci_tab(b["x"] + b["xp"], sqrt(V["x", "x"] + V["xp", "xp"] + 2 * V["x", "xp"])))]
+      out[, p_interazione := 2 * pnorm(-abs(b["xp"] / sqrt(V["xp", "xp"])))]
+    }
+  }
+  out
+}
+
+if (esiste("or_controlli")) { or_controlli <- carica("or_controlli") } else {
+  t0 <- Sys.time()
+  or_controlli <- rbindlist(lapply(seq_len(nrow(voci)), function(i) rbindlist(lapply(FINESTRE_OR, function(w)
+    cbind(voci[i, list(tipo, gruppo, livello, voce)], finestra = w, stima_or(indicatore(voci$codici[[i]], w)))), fill = TRUE)), fill = TRUE)
+  salva(or_controlli, "or_controlli"); cat("ORs computed in", minuti(t0), "min\n")
+}
+for (cc in c("PR", "PR_low", "PR_up", "OR", "OR_low", "OR_up", "ORadj", "ORadj_low", "ORadj_up", "OR_gaba", "OR_gaba_low",
+             "OR_gaba_up", "OR_preg", "OR_preg_low", "OR_preg_up", "p_interazione"))
+  if (!cc %in% names(or_controlli)) or_controlli[, (cc) := NA_real_]
+fmt <- function(e, l, u) ifelse(is.na(e), "-", sprintf("%.2f (%.2f-%.2f)", e, l, u))
+tab_or <- or_controlli[, list(tipo, gruppo, livello, voce, finestra, casi = paste0(casi_esp, " (", pct_casi, "%)"),
+                              controlli = paste0(ctrl_esp, " (", pct_ctrl, "%)"), PR = fmt(PR, PR_low, PR_up),
+                              OR_grezzo = fmt(OR, OR_low, OR_up), OR_aggiustato = fmt(ORadj, ORadj_low, ORadj_up),
+                              OR_gabapentin = fmt(OR_gaba, OR_gaba_low, OR_gaba_up), OR_pregabalin = fmt(OR_preg, OR_preg_low, OR_preg_up),
+                              p_interazione = signif(p_interazione, 2))]
+print(tab_or[livello == "gruppo" & finestra == 365])
+csv(tab_or, "or_controlli_tabella")
+
+## plausibility check: negatives should have an adjusted OR close to 1
+neg365 <- or_controlli[tipo == "negativo" & livello == "gruppo" & finestra == 365 & !is.na(ORadj)]
+cat("Negative controls (365 days): median adjusted OR =", round(median(neg365$ORadj), 2),
+    "| negativi con IC tutto sopra 1.5:", sum(neg365$ORadj_low > 1.5), "\n")
+
+## plots
+gp1 <- or_controlli[livello == "gruppo" & !is.na(ORadj)]
+g_or <- ggplot(gp1, aes(ORadj, reorder(gruppo, ORadj), colour = factor(finestra), shape = tipo)) +
+  geom_point(position = position_dodge(width = 0.6)) +
+  geom_errorbar(aes(xmin = ORadj_low, xmax = ORadj_up), width = 0, orientation = "y", position = position_dodge(width = 0.6)) +
+  geom_vline(xintercept = 1, linetype = 2) + scale_x_log10() +
+  labs(x = "OR adjusted for contacts (95% CI, log scale)", y = NULL, colour = "Window (days)", shape = NULL,
+       title = "Positive, negative and off-label controls: OR by window") + theme_minimal()
+print(g_or); png_g(g_or, "fig_or_controlli_finestre", h = 9)
+
+gp2 <- melt(or_controlli[livello == "gruppo" & finestra == 365 & !is.na(OR_gaba)],
+            id.vars = c("gruppo", "tipo"), measure.vars = list(c("OR_gaba", "OR_preg"), c("OR_gaba_low", "OR_preg_low"), c("OR_gaba_up", "OR_preg_up")),
+            variable.name = "molecola", value.name = c("est", "low", "up"))
+gp2[, molecola := c("gabapentin", "pregabalin")[molecola]]
+g_mol <- ggplot(gp2, aes(est, reorder(gruppo, est), colour = molecola)) +
+  geom_point(position = position_dodge(width = 0.5)) +
+  geom_errorbar(aes(xmin = low, xmax = up), width = 0, orientation = "y", position = position_dodge(width = 0.5)) +
+  geom_vline(xintercept = 1, linetype = 2) + scale_x_log10() +
+  labs(x = "Adjusted OR (95% CI, log scale)", y = NULL, colour = NULL, title = "OR by drug (365-day window)") + theme_minimal()
+print(g_mol); png_g(g_mol, "fig_or_controlli_molecola", h = 9)
+
+g_pr <- ggplot(or_controlli[livello == "gruppo" & finestra == 365 & !is.na(PR)], aes(PR, reorder(gruppo, PR), colour = tipo)) +
+  geom_point() + geom_errorbar(aes(xmin = PR_low, xmax = PR_up), width = 0, orientation = "y") +
+  geom_vline(xintercept = 1, linetype = 2) + scale_x_log10() +
+  labs(x = "Prevalence ratio cases / controls (Katz 95% CI, log scale)", y = NULL, colour = NULL,
+       title = "Prevalence of the control conditions in cases vs controls (365 days)") + theme_minimal()
+print(g_pr); png_g(g_pr, "fig_pr_controlli", h = 8)
+
+g_cod <- ggplot(or_controlli[livello == "codice" & finestra == 365 & !is.na(ORadj)],
+                aes(ORadj, reorder(voce, ORadj), colour = tipo)) +
+  geom_point() + geom_errorbar(aes(xmin = ORadj_low, xmax = ORadj_up), width = 0, orientation = "y") +
+  geom_vline(xintercept = 1, linetype = 2) + scale_x_log10() +
+  labs(x = "Adjusted OR (95% CI, log scale)", y = NULL, colour = NULL,
+       title = "OR of each control code (365 days)") + theme_minimal()
+print(g_cod); png_g(g_cod, "fig_or_controlli_codici", h = 11)
+
+## trend with the window: does the OR grow closer to the index date? (expected for true indications)
+g_fin <- ggplot(or_controlli[livello == "gruppo" & !is.na(ORadj)], aes(finestra, ORadj, colour = gruppo)) +
+  geom_line() + geom_point() + facet_wrap(~ tipo) + scale_y_log10() + scale_x_continuous(breaks = FINESTRE_OR) +
+  geom_hline(yintercept = 1, linetype = 2) +
+  labs(x = "Window before the index date (days)", y = "Adjusted OR (log scale)", colour = NULL,
+       title = "ORs of the controls by window") + theme_minimal() + theme(legend.position = "bottom")
+print(g_fin); png_g(g_fin, "fig_or_controlli_andamento", w = 11, h = 7)
+```
+
+# A5. Training / test split by matched set
+
+Matched sets stay whole: 70% is used to choose the variables, 30% to estimate.
+
+```{r v12-5-split}
+set.seed(SEED)
+u     <- unique(design1$set_id)
+s_tr  <- sample(u, round(QUOTA_TRAIN * length(u)))
+train <- design1$set_id %in% s_tr; test <- !train
+fold  <- integer(nrow(design1))
+fold[train] <- sample(rep(seq_len(N_FOLD), length.out = length(s_tr)))[match(design1$set_id[train], s_tr)]
+cat("Training:", sum(train), "rows (", length(s_tr), "sets) | test:", sum(test), "rows\n")
+salva(list(train = train, test = test, fold = fold), "split")
+```
+
+# A6. Screening: six penalised methods (thesis 4.3)
+
+LASSO, Ridge, Elastic Net, SLOPE, L0 and Dantzig selector, with the parameters chosen by cross-validation.
+
+```{r v12-6-screening}
+## Penalised logistic regression on the candidate diagnoses; standardised sex, age and Charlson NOT penalised.
+## Parameters chosen by 10-fold CV by matched set, AUC criterion; coefficients used only for ranking.
+Wcov <- cbind(eta_z = as.numeric(scale(design1$eta)), femmina = design1$femmina, charlson_z = as.numeric(scale(design1$ch)))
+Z    <- cbind(Matrix(Wcov, sparse = TRUE), X[, scr_cols])
+pfac <- c(rep(0, ncol(Wcov)), rep(1, length(scr_cols)))
+Ztr <- Z[train, ]; ytr <- y[train]; ftr <- fold[train]
+solo_diag <- function(b) { b <- b[scr_cols]; b[is.na(b)] <- 0; b }
+
+coefs <- if (esiste("coefs")) carica("coefs") else list()
+for (m in c("LASSO", "ElasticNet", "Ridge")) {
+  if (!is.null(coefs[[m]])) next
+  a <- c(LASSO = 1, ElasticNet = ALPHA_EN, Ridge = 0)[[m]]; t0 <- Sys.time()
+  cv <- cv.glmnet(Ztr, ytr, family = "binomial", alpha = a, foldid = ftr, type.measure = "auc", penalty.factor = pfac)
+  b <- as.vector(coef(cv, s = "lambda.min")); names(b) <- c("(Intercept)", colnames(Z)); b <- solo_diag(b)
+  if (m == "Ridge") attr(b, "selezione") <- names(sort(-abs(b)))[1:N_STAR]
+  coefs[[m]] <- b; salva(coefs, "coefs"); cat(m, ":", sum(b != 0), "(", minuti(t0), "min)\n")
+}
+
+## ===== SLOW METHODS (SLOPE, L0, Dantzig) IN A SEPARATE R PROCESS =====
+## If a package crashes (C++ error, as with L0Learn), only the separate process dies: the session stays alive.
+set.seed(SEED); s_sub <- sample(s_tr, min(N_SET_LENTI, length(s_tr)))
+r_sub <- which(design1$set_id %in% s_sub)
+DIR_ISO <- file.path(DIR_OUT, "isolati"); dir.create(DIR_ISO, showWarnings = FALSE)
+saveRDS(list(Zs = Z[r_sub, ], ys = y[r_sub], fsub = fold[r_sub], scr_cols = scr_cols, N_FOLD = N_FOLD,
+             Q_SLOPE = Q_SLOPE, SEED = SEED), file.path(DIR_ISO, "input.rds"))
+
+esegui_isolato <- function(metodo) {
+  out <- file.path(DIR_ISO, paste0(metodo, ".rds")); if (file.exists(out) && !RIFAI) return(readRDS(out))
+  script <- file.path(DIR_ISO, paste0(metodo, ".R")); logf <- file.path(DIR_ISO, paste0(metodo, ".log"))
+  writeLines(c(
+    sprintf('inp <- readRDS("%s"); list2env(inp, environment()); suppressPackageStartupMessages(library(Matrix))', file.path(DIR_ISO, "input.rds")),
+    'auc_mw <- function(sc, yy) { r <- rank(sc); n1 <- sum(yy == 1); n0 <- sum(yy == 0); (sum(r[yy == 1]) - n1*(n1+1)/2) / (n1*n0) }',
+    'xs <- Zs[, scr_cols]',
+    switch(metodo,
+      SLOPE = c(
+        'full <- SLOPE::SLOPE(xs, ys, family = "binomial", q = Q_SLOPE, path_length = 30)',
+        'cm <- function(f) { m <- coef(f); if (is.list(m)) m <- m[[1]]; m <- as.matrix(m); if (nrow(m) == ncol(xs)) m <- rbind(0, m); m }',
+        'auc <- 0; for (k in seq_len(N_FOLD)) { t <- fsub != k',
+        '  f <- SLOPE::SLOPE(xs[t, ], ys[t], family = "binomial", q = Q_SLOPE, alpha = full$alpha)',
+        '  P <- as.matrix(cbind(1, xs[!t, ]) %*% cm(f)); auc <- auc + apply(P, 2, auc_mw, yy = ys[!t]) }',
+        'j <- which.max(auc); b <- setNames(as.numeric(cm(full)[-1, j]), scr_cols)'),
+      L0 = c(
+        '## internal CV of L0Learn (5 folds): a hand-made lambda grid made the package crash',
+        'set.seed(SEED); cvf <- L0Learn::L0Learn.cvfit(as(xs, "dgCMatrix"), ifelse(ys == 1, 1, -1), loss = "Logistic",',
+        '                                               penalty = "L0L2", nFolds = 5, nGamma = 5, maxSuppSize = 150)',
+        'g <- which.min(sapply(cvf$cvMeans, min)); i <- which.min(cvf$cvMeans[[g]])',
+        'cc <- as.vector(as.matrix(coef(cvf, lambda = cvf$fit$lambda[[g]][i], gamma = cvf$fit$gamma[g])))',
+        'b <- setNames(tail(cc, length(scr_cols)), scr_cols)'),
+      Dantzig = c(
+        'dlp <- function(x, yy, lams) { x <- as.matrix(x); s <- apply(x, 2, sd); keep <- s > 0; xs2 <- scale(x[, keep])',
+        '  yc <- yy - mean(yy); n <- nrow(xs2); G <- crossprod(xs2)/n; g <- as.vector(crossprod(xs2, yc))/n; p <- ncol(xs2)',
+        '  A <- rbind(cbind(G, -G), cbind(-G, G))',
+        '  B <- sapply(lams, function(l) { r <- lpSolve::lp("min", rep(1, 2*p), A, rep("<=", 2*p), c(g + l, l - g))',
+        '    if (r$status != 0) rep(0, p) else r$solution[1:p] - r$solution[(p+1):(2*p)] })',
+        '  out <- matrix(0, ncol(x), length(lams)); out[keep, ] <- B / s[keep]; out }',
+        'xm <- as.matrix(xs); ok <- apply(xm, 2, sd) > 0',
+        'lmax <- max(abs(crossprod(scale(xm[, ok]), ys - mean(ys)))) / nrow(xm)',
+        'lams <- lmax * exp(seq(log(0.9), log(0.01), length.out = 20)); auc <- 0',
+        'for (k in seq_len(N_FOLD)) { t <- fsub != k; B <- dlp(xm[t, ], ys[t], lams)',
+        '  auc <- auc + apply(xm[!t, ] %*% B, 2, auc_mw, yy = ys[!t]) }',
+        'b <- setNames(dlp(xm, ys, lams[which.max(auc)])[, 1], scr_cols)')),
+    sprintf('saveRDS(b, "%s")', out)), script)
+  rs <- file.path(R.home("bin"), "Rscript"); t0 <- Sys.time()
+  esito <- system2(rs, shQuote(script), stdout = logf, stderr = logf)
+  if (file.exists(out)) { cat(metodo, ": OK (", minuti(t0), "min)\n"); return(readRDS(out)) }
+  message(metodo, " FAILED (code ", esito, "): see ", logf, " - method skipped, the pipeline goes on.")
+  NULL
+}
+for (m in c("SLOPE", "L0", "Dantzig")) if (is.null(coefs[[m]])) {
+  b <- esegui_isolato(m); if (!is.null(b)) { coefs[[m]] <- b; salva(coefs, "coefs"); cat(m, ":", sum(b != 0), "selected\n") }
+}
+auc_mw <- function(sc, yy) { r <- rank(sc); n1 <- sum(yy == 1); n0 <- sum(yy == 0); (sum(r[yy == 1]) - n1*(n1+1)/2) / (n1*n0) }
+Zte <- Z[test, ]; yte <- y[test]
+
+## ---- metrics (thesis 4.4) ----
+wilson <- function(x, n) { if (n == 0) return(c(NA, NA)); z <- 1.96; p <- x / n
+  c((p + z^2/(2*n) - z*sqrt(p*(1-p)/n + z^2/(4*n^2))) / (1 + z^2/n), (p + z^2/(2*n) + z*sqrt(p*(1-p)/n + z^2/(4*n^2))) / (1 + z^2/n)) }
+selez <- function(m) { b <- coefs[[m]]; s <- attr(b, "selezione"); if (is.null(s)) names(b)[b != 0] else s }
+metr <- function(m) {
+  b <- coefs[[m]]; o <- names(sort(-b)); sel <- selez(m)
+  np <- sum(sel %in% pos); nn <- sum(sel %in% neg); rr <- sum(head(o, K_REC) %in% pos); ci <- wilson(rr, length(pos))
+  pr <- 1 - (match(pos, o) - 1) / (length(o) - 1)
+  sc <- as.vector(Zte[, scr_cols] %*% b[scr_cols])
+  data.table(metodo = m, selezionate = length(sel), precision10 = mean(head(o, K_PREC) %in% pos),
+             recall20 = round(rr / length(pos), 2), recall20_IC = sprintf("%.2f-%.2f", ci[1], ci[2]),
+             positivi_sel = np, negativi_sel = nn, FDR_stimato = round(if (np + nn) nn / (np + nn) else NA, 3),
+             rango_pos_mediano = round(median(pr), 2), rango_pos_IQR = sprintf("%.2f-%.2f", quantile(pr, .25), quantile(pr, .75)),
+             AUC_test = round(auc_mw(sc, yte), 3))
+}
+riass <- rbindlist(lapply(names(coefs), metr)); print(riass)
+
+sel_tab <- data.table(feature = scr_cols)
+for (m in names(coefs)) sel_tab[, (m) := as.integer(feature %in% selez(m))]
+sel_tab[, n_metodi := rowSums(.SD), .SDcols = names(coefs)]
+sel_tab[, OR_lasso := round(exp(coefs$LASSO[feature]), 3)]
+sel_tab <- merge(sel_tab, lab, by = "feature", all.x = TRUE); setorder(sel_tab, -n_metodi, -OR_lasso)
+salva(riass, "riass"); salva(sel_tab, "sel_tab"); csv(riass, "screening_metriche"); csv(sel_tab, "screening_selezioni")
+print(head(sel_tab, 30))
+```
+
+```{r v12-6b-grafici-screening}
+rk <- rbindlist(lapply(names(coefs), function(m) { o <- names(sort(-coefs[[m]]))
+  data.table(metodo = m, k = seq_len(min(150, length(o))), recall = cumsum(head(o, 150) %in% pos) / length(pos)) }))
+g1 <- ggplot(rk, aes(k, recall, colour = metodo, linetype = metodo)) + geom_line(linewidth = 0.8) +
+  labs(x = "Top k diagnoses", y = "Recall of the positive controls", title = "Recall@k of the six methods") + theme_minimal()
+print(g1); png_g(g1, "fig_screening_recall_k")
+
+lm <- melt(riass[, list(metodo, precision10, recall20, FDR_stimato, AUC_test)], id.vars = "metodo")
+g2 <- ggplot(lm, aes(metodo, value, fill = metodo)) + geom_col(width = 0.6, show.legend = FALSE) +
+  facet_wrap(~ variable, scales = "free_y") + labs(x = NULL, y = NULL, title = "Screening metrics") +
+  theme_minimal() + theme(axis.text.x = element_text(angle = 45, hjust = 1))
+print(g2); png_g(g2, "fig_screening_metriche")
+
+pr_dt <- rbindlist(lapply(names(coefs), function(m) { o <- names(sort(-coefs[[m]]))
+  data.table(metodo = m, feature = c(pos, neg), tipo = rep(c("positivo", "negativo"), c(length(pos), length(neg))),
+             rango = 1 - (match(c(pos, neg), o) - 1) / (length(o) - 1)) }))
+g3 <- ggplot(pr_dt, aes(metodo, rango, colour = tipo)) + geom_point(position = position_jitter(width = 0.15, height = 0), alpha = 0.8) +
+  facet_wrap(~ tipo, ncol = 1) + labs(x = NULL, y = "Percentile rank (1 = top)", colour = NULL,
+                                       title = "Position of the controls in the ranking of each method") + theme_minimal()
+print(g3); png_g(g3, "fig_screening_percentile_rank", h = 7)
+
+cp <- rbindlist(lapply(names(coefs), function(m) { s <- selez(m)
+  data.table(metodo = m, tipo = c("positivi", "negativi"), n = c(sum(s %in% pos), sum(s %in% neg))) }))
+g4 <- ggplot(cp, aes(metodo, n, fill = tipo)) + geom_col(position = "dodge", width = 0.6) +
+  labs(x = NULL, y = "Number of control codes selected", fill = NULL, title = "Controls selected by method") + theme_minimal()
+print(g4); png_g(g4, "fig_screening_controlli")
+```
+
+# A7. Causal discovery (thesis 4.5)
+
+Causal discovery on the training part: which diagnoses are directly linked to starting the drug.
+
+```{r v12-7-scoperta-causale}
+stopifnot("bnlearn not installed" = HA_BNLEARN)
+## variables: controls + diagnoses chosen by >= 3 methods (>= 100 occurrences in training) + drugs as nodes
+occ <- Matrix::colSums(X[train, scr_cols])
+v_diag <- unique(c(intersect(c(pos, neg), scr_cols), sel_tab[n_metodi >= 3, feature]))
+v_diag <- v_diag[occ[v_diag] >= MIN_OCC_CD]
+atc <- colnames(X)[grepl("^ATC", colnames(X))]
+n1 <- Matrix::colSums(X[train & y == 1, atc]); n0 <- Matrix::colSums(X[train & y == 0, atc])
+ok <- (n1 + n0) / sum(train) >= SOGLIA_DIAG
+v_atc <- head(atc[ok][order(-abs(log((n1[ok] + 0.5) / (n0[ok] + 0.5))))], N_FARMACI_CD)
+v_cd <- c(v_diag, v_atc)
+cat("Nodes: diagnoses", length(v_diag), "| drugs", length(v_atc), "\n")
+
+prepara <- function(righe, vars = v_cd, inizio = TRUE) {
+  d <- as.data.table(as.matrix(X[righe, vars, drop = FALSE]) > 0)
+  d <- d[, lapply(.SD, function(v) factor(as.integer(v), levels = 0:1))]
+  cont <- design1$contatti[righe]; q <- unique(quantile(cont, c(0, .25, .5, .75, 1), na.rm = TRUE))
+  d[, `:=`(T0_SESSO = factor(design1$femmina[righe], levels = 0:1), T0_ETA = cut(design1$eta[righe], c(-Inf, 34, 54, 74, Inf)),
+           T0_CONTATTI = if (length(q) > 2) cut(cont, q, include.lowest = TRUE) else factor(cont > 0))]
+  if (inizio) d[, INIZIO := factor(y[righe], levels = 0:1)]
+  d <- d[complete.cases(d)]; d <- d[, lapply(.SD, droplevels)]
+  as.data.frame(d)[, vapply(d, function(v) nlevels(v) > 1, logical(1)), drop = FALSE]
+}
+tier_di <- function(n) ifelse(startsWith(n, "T0_"), 0L, ifelse(n == "INIZIO" | startsWith(n, "ATCconc_"), 2L, 1L))
+blacklist_tier <- function(nodi) {
+  tt <- tier_di(nodi); g <- expand.grid(from = nodi, to = nodi, stringsAsFactors = FALSE)
+  g <- g[g$from != g$to & tt[match(g$from, nodi)] > tt[match(g$to, nodi)], ]
+  matrix(c(as.character(g$from), as.character(g$to)), ncol = 2, dimnames = list(NULL, c("from", "to")))
+}
+set.seed(SEED); s_cd <- sample(s_tr, min(N_SET_CD, length(s_tr))); r_cd <- which(design1$set_id %in% s_cd)
+D_cd <- prepara(r_cd); bl <- blacklist_tier(names(D_cd))
+
+## (1) hill-climbing BIC with bootstrap: strength of the arc to START and Markov blanket
+if (esiste("boot_cd")) { bs <- carica("boot_cd") } else {
+  t0 <- Sys.time()
+  bs <- bnlearn::boot.strength(D_cd, R = B_BOOT, algorithm = "hc", algorithm.args = list(score = "bic", blacklist = bl))
+  salva(bs, "boot_cd"); cat("Bootstrap HC:", minuti(t0), "min\n")
+}
+avg <- bnlearn::averaged.network(bs, threshold = SOGLIA_FORZA); mb <- bnlearn::mb(avg, "INIZIO")
+bs <- as.data.table(bs)
+cd <- data.table(feature = setdiff(names(D_cd), "INIZIO"))
+cd[bs[to == "INIZIO"], on = c(feature = "from"), forza := i.strength][is.na(forza), forza := 0]
+cd[, `:=`(diretto = forza >= SOGLIA_FORZA, in_mb = feature %in% mb, tier = paste0("T", tier_di(feature)))]
+
+## (2) PC-stable (constraint-based) with the same blacklist
+pcs <- tryCatch(bnlearn::pc.stable(D_cd, blacklist = bl, alpha = ALPHA_CD), error = function(e) { message("PC-stable: ", conditionMessage(e)); NULL })
+cd[, pc_adiacente := if (!is.null(pcs)) feature %in% bnlearn::nbr(pcs, "INIZIO") else NA]
+
+## (3) local HITON-PC: stability as a neighbour of START over 10 subsamples
+set.seed(SEED); freq_h <- table(unlist(lapply(1:10, function(b) {
+  rr <- sample(nrow(D_cd), round(nrow(D_cd) / 2))
+  tryCatch(bnlearn::learn.nbr(D_cd[rr, ], node = "INIZIO", method = "si.hiton.pc", blacklist = bl, alpha = ALPHA_CD),
+           error = function(e) { message("HITON-PC: ", conditionMessage(e)); character(0) }) }))) / 10
+cd[, hiton_freq := as.numeric(freq_h[feature])][is.na(hiton_freq), hiton_freq := 0]
+cd <- merge(cd, lab, by = "feature", all.x = TRUE); setorder(cd, -forza)
+print(cd[forza > 0 | pc_adiacente %in% TRUE | hiton_freq > 0])
+
+## (4) network on the controls only: neighbours of each diagnosis linked to START (codes that "go with" an indication)
+D_ctrl <- prepara(r_cd[y[r_cd] == 0], inizio = FALSE)
+net_ctrl <- bnlearn::hc(D_ctrl, score = "bic", blacklist = blacklist_tier(names(D_ctrl)))
+vicini <- rbindlist(lapply(intersect(cd[diretto == TRUE, feature], names(D_ctrl)), function(f)
+  data.table(diagnosi = f, vicini = paste(bnlearn::nbr(net_ctrl, f), collapse = ", "))))
+print(vicini)
+salva(cd, "cd"); salva(vicini, "cd_vicini"); csv(cd, "cd_risultati"); csv(vicini, "cd_vicini_controlli")
+
+gcd <- ggplot(head(cd[order(-forza)], 30), aes(reorder(feature, forza), forza, fill = fifelse(is.na(tipo), "unlabelled", tipo))) +
+  geom_col(width = 0.7) + geom_hline(yintercept = SOGLIA_FORZA, linetype = 2) + coord_flip() +
+  labs(x = NULL, y = "Strength of the arc to starting (share of bootstraps)", fill = NULL,
+       title = "Causal discovery: direct links with starting the drug") + theme_minimal()
+print(gcd); png_g(gcd, "fig_cd_forza", h = 8)
+```
+
+```{r v12-7b-rfci}
+## (5) RFCI: allows for unmeasured confounders (thesis 4.5)
+if (!HA_PCALG) { message("pcalg not installed: RFCI skipped.") } else if (esiste("rfci")) { rfci <- carica("rfci"); print(rfci) } else {
+  vv <- head(unique(c(cd[order(-forza)][forza > 0, feature], intersect(c(pos, neg), names(D_cd)))), 24)
+  Dm <- D_cd[, c(vv, "INIZIO")]; dm <- sapply(Dm, function(v) as.integer(v) - 1L); nlev <- vapply(Dm, nlevels, integer(1))
+  t0 <- Sys.time()
+  f <- tryCatch(pcalg::rfci(suffStat = list(dm = dm, nlev = nlev, adaptDF = FALSE), indepTest = pcalg::disCItest,
+                            alpha = ALPHA_CD, labels = colnames(dm), m.max = 3, skel.method = "stable"),
+                error = function(e) { message("RFCI: ", conditionMessage(e)); NULL })
+  cat("RFCI:", minuti(t0), "min\n")
+  if (!is.null(f)) {
+    A <- f@amat; j <- which(colnames(A) == "INIZIO")
+    rfci <- data.table(feature = rownames(A), a = A[, j], b = A[j, ])[a != 0]
+    rfci[, arco := fcase(a == 2 & b == 3, "variable --> START", a == 2 & b == 2, "variable <-> START (latent confounder)",
+                         a == 2 & b == 1, "variable o-> START", a == 3 & b == 2, "START --> variable", default = "undirected")]
+    rfci[arco == "START --> variable" & tier_di(feature) < 2, arco := "variabile --> INIZIO (orientato dai tier)"]
+    rfci <- merge(rfci, lab, by = "feature", all.x = TRUE); print(rfci); salva(rfci, "rfci"); csv(rfci, "cd_rfci")
+  }
+}
+```
+
+# A8. DML: post-double selection + conditional logistic regression (thesis 4.6)
+
+Double machine learning: for each diagnosis I estimate the OR adjusted for the others, then calibrate on the negative controls.
+
+```{r v12-8-dml}
+library(survival)
+cand <- unique(c(intersect(c(pos, neg), scr_cols), sel_tab[n_metodi >= 3, feature], cd[diretto == TRUE & feature %in% scr_cols, feature]))
+cand <- head(cand, MAX_CAND_DML)
+conc <- colnames(X)[startsWith(colnames(X), "ATCconc_")]; conc <- conc[Matrix::colSums(X[train, conc]) / sum(train) >= SOGLIA_DIAG]
+cat("DML candidates:", length(cand), "| concurrent drugs for version B:", length(conc), "\n")
+DIR_DML <- file.path(DIR_OUT, "dml"); dir.create(DIR_DML, showWarnings = FALSE)
+pf_cov <- function(M) ifelse(colnames(M) %in% colnames(Wcov), 0, 1)
+Zv <- function(v) if (v == "A_diagnosi") Z else cbind(Z, X[, conc])
+
+## selection on the TRAINING part: LASSO for the outcome (once per version)
+SY <- list()
+for (v in VERSIONI_DML) {
+  f <- file.path(DIR_DML, paste0("SY_", v, ".rds"))
+  if (file.exists(f) && !RIFAI) { SY[[v]] <- readRDS(f); next }
+  Zt <- Zv(v)[train, ]
+  cvY <- cv.glmnet(Zt, ytr, family = "binomial", foldid = ftr, penalty.factor = pf_cov(Zt))
+  bY <- coef(cvY, s = "lambda.min"); SY[[v]] <- setdiff(rownames(bY)[as.vector(bY) != 0], c("(Intercept)", colnames(Wcov)))
+  saveRDS(SY[[v]], f); cat(v, ": selected for the outcome", length(SY[[v]]), "\n")
+}
+
+lc_all <- log1p(design1$contatti); pg_all <- design1$preg
+stima_pds <- function(fx, v) {
+  out <- file.path(DIR_DML, paste0(v, "__", make.names(fx), ".rds"))
+  if (file.exists(out) && !RIFAI) return(readRDS(out))
+  ZZ <- Zv(v); altre <- setdiff(colnames(ZZ), fx)
+  res <- data.table(feature = fx, versione = v, esposti_test = sum(X[test, fx]), n_conf = NA_integer_, beta = NA_real_, se = NA_real_,
+                    beta_gaba = NA_real_, se_gaba = NA_real_, beta_preg = NA_real_, se_preg = NA_real_, p_int = NA_real_)
+  ## (1) selection on the training part: LASSO for the diagnosis D
+  SD <- tryCatch({ cvD <- cv.glmnet(ZZ[train, altre], as.numeric(X[train, fx]), family = "binomial", foldid = ftr,
+                                    penalty.factor = pf_cov(ZZ[, altre]))
+    bD <- coef(cvD, s = "lambda.min"); setdiff(rownames(bD)[as.vector(bD) != 0], c("(Intercept)", colnames(Wcov))) },
+    error = function(e) character(0))
+  U <- setdiff(unique(c(SD, SY[[v]])), fx); res[, n_conf := length(U)]
+  ## (2) estimation on the TEST part: conditional logistic regression on the matched sets (+ contacts if AGGIUSTA_CONTATTI_DML)
+  d  <- as.numeric(X[test, fx]); M <- as.matrix(ZZ[test, U, drop = FALSE]); M <- M[, apply(M, 2, var) > 0, drop = FALSE]
+  st <- design1$set_id[test]; yy <- y[test]; lc <- lc_all[test]; pg <- pg_all[test]
+  frm <- function(extra) as.formula(paste("yy ~ d", extra, if (ncol(M)) "+ M" else "", if (AGGIUSTA_CONTATTI_DML) "+ lc" else "", "+ strata(st)"))
+  m1 <- tryCatch(clogit(frm(""), method = "approximate"), error = function(e) NULL)
+  if (!is.null(m1)) res[, `:=`(beta = coef(m1)["d"], se = sqrt(vcov(m1)["d", "d"]))]
+  if (!all(is.na(pg)) && sum(d * pg) >= 10) {
+    dp <- d * pg; m2 <- tryCatch(clogit(frm("+ dp"), method = "approximate"), error = function(e) NULL)
+    if (!is.null(m2)) { b <- coef(m2); V <- vcov(m2)
+      res[, `:=`(beta_gaba = b["d"], se_gaba = sqrt(V["d", "d"]), beta_preg = b["d"] + b["dp"],
+                 se_preg = sqrt(V["d", "d"] + V["dp", "dp"] + 2 * V["d", "dp"]), p_int = 2 * pnorm(-abs(b["dp"] / sqrt(V["dp", "dp"]))))] }
+  }
+  saveRDS(res, out); res
+}
+t0 <- Sys.time(); dml <- list()
+for (v in VERSIONI_DML) for (i in seq_along(cand)) {
+  dml[[paste(v, cand[i])]] <- stima_pds(cand[i], v)
+  if (i %% 10 == 0) cat(v, i, "/", length(cand), "(", minuti(t0), "min)\n")
+}
+dml <- merge(rbindlist(dml), lab, by = "feature", all.x = TRUE)
+salva(dml, "dml_grezzo")
+```
+
+```{r v12-8b-plr}
+## Robustness: partially linear estimator with cross-fitting (thesis 4.6), robust SEs by matched set
+if (FARE_PLR) {
+  st_te <- design1$set_id[test]; u_te <- unique(st_te)
+  fx_te <- sample(rep(seq_len(K_PLR), length.out = length(u_te)))[match(st_te, u_te)]
+  Zt_A <- Z[test, ]; yT <- y[test]
+  rY <- numeric(length(yT))
+  for (k in seq_len(K_PLR)) { a <- fx_te != k
+    m <- cv.glmnet(Zt_A[a, ], yT[a], family = "gaussian", nfolds = 5, penalty.factor = pf_cov(Zt_A))
+    rY[!a] <- yT[!a] - as.numeric(predict(m, Zt_A[!a, ], s = "lambda.min")) }
+  plr <- rbindlist(lapply(cand, function(fx) {
+    out <- file.path(DIR_DML, paste0("PLR__", make.names(fx), ".rds")); if (file.exists(out) && !RIFAI) return(readRDS(out))
+    d <- as.numeric(X[test, fx]); altre <- setdiff(colnames(Zt_A), fx); rD <- numeric(length(d))
+    ok <- tryCatch({ for (k in seq_len(K_PLR)) { a <- fx_te != k
+      m <- cv.glmnet(Zt_A[a, altre], d[a], family = "gaussian", nfolds = 5, penalty.factor = pf_cov(Zt_A[, altre]))
+      rD[!a] <- d[!a] - as.numeric(predict(m, Zt_A[!a, altre], s = "lambda.min")) }; TRUE }, error = function(e) FALSE)
+    r <- data.table(feature = fx, theta_plr = NA_real_, se_plr = NA_real_)
+    if (ok && sum(rD^2) > 0) { th <- sum(rD * rY) / sum(rD^2); e <- rD * (rY - th * rD)
+      sc <- tapply(e, st_te, sum); r[, `:=`(theta_plr = th, se_plr = sqrt(sum(sc^2)) / sum(rD^2))] }
+    saveRDS(r, out); r }))
+  salva(plr, "plr"); csv(plr, "dml_plr")
+}
+```
+
+```{r v12-8c-calibrazione}
+## empirical calibration on the negative controls, BH, E-value (thesis 4.6)
+calibra <- function(dv, escludi = character(0)) {
+  nc <- dv[tipo == "negativo" & !is.na(beta) & se > 0 & !(feature %in% escludi)]
+  if (nrow(nc) >= 3) { nll <- function(p) -sum(dnorm(nc$beta, p[1], sqrt(nc$se^2 + exp(p[2])^2), log = TRUE))
+    o <- optim(c(mean(nc$beta), log(max(sd(nc$beta), 0.01))), nll); c(mu = o$par[1], tau = exp(o$par[2]), n = nrow(nc))
+  } else c(mu = 0, tau = 0, n = nrow(nc))
+}
+ev <- function(or) ifelse(is.na(or) | or <= 1, 1, or + sqrt(or * (or - 1)))
+dml_fin <- rbindlist(lapply(VERSIONI_DML, function(v) {
+  dv <- dml[versione == v]; cb <- calibra(dv)
+  dv[, `:=`(mu = cb["mu"], tau = cb["tau"], n_neg_cal = cb["n"], se_cal = sqrt(se^2 + cb["tau"]^2))]
+  dv[, `:=`(OR = exp(beta), OR_low = exp(beta - 1.96 * se), OR_up = exp(beta + 1.96 * se),
+            OR_cal = exp(beta - mu), OR_cal_low = exp(beta - mu - 1.96 * se_cal), OR_cal_up = exp(beta - mu + 1.96 * se_cal),
+            p_raw = 2 * pnorm(-abs(beta / se)), p_cal = 2 * pnorm(-abs((beta - mu) / se_cal)),
+            OR_gaba = exp(beta_gaba - mu), OR_preg = exp(beta_preg - mu))]
+  dv[, `:=`(p_fdr_raw = p.adjust(p_raw, "BH"), p_fdr = p.adjust(p_cal, "BH"))]
+  dv[, `:=`(E_value = round(ev(OR_cal), 2), E_value_IC = round(ev(OR_cal_low), 2))]
+  cat(v, ": mu =", round(cb["mu"], 3), "(OR", round(exp(cb["mu"]), 2), ") tau =", round(cb["tau"], 3), "from", cb["n"], "negatives\n")
+  dv }))
+if (exists("plr")) dml_fin <- merge(dml_fin, plr, by = "feature", all.x = TRUE)
+setorder(dml_fin, versione, p_fdr)
+print(dml_fin[, list(versione, feature, tipo, esposti_test, OR = round(OR, 2), OR_cal = round(OR_cal, 2),
+                     IC_cal = sprintf("%.2f-%.2f", OR_cal_low, OR_cal_up), p_fdr = signif(p_fdr, 2), E_value,
+                     OR_gaba = round(OR_gaba, 2), OR_preg = round(OR_preg, 2))][1:60])
+salva(dml_fin, "dml"); csv(dml_fin, "dml_risultati")
+
+fp <- dml_fin[!is.na(beta) & (!is.na(tipo) | p_fdr < 0.05)]
+gfp <- ggplot(fp, aes(OR_cal, reorder(feature, OR_cal), colour = fifelse(is.na(tipo), "unlabelled", tipo))) +
+  geom_point() + geom_errorbar(aes(xmin = OR_cal_low, xmax = OR_cal_up), width = 0, orientation = "y") +
+  geom_vline(xintercept = 1, linetype = 2) + scale_x_log10() + facet_wrap(~ versione) +
+  labs(x = "Calibrated OR (95% CI, log scale)", y = NULL, colour = NULL, title = "DML: calibrated ORs") + theme_minimal()
+print(gfp); png_g(gfp, "fig_dml_forest", w = 12, h = max(6, nrow(fp) * 0.12))
+gv <- ggplot(dml_fin[!is.na(beta)], aes(beta - mu, -log10(p_cal), colour = fifelse(is.na(tipo), "unlabelled", tipo))) +
+  geom_point(alpha = 0.8) + geom_hline(yintercept = -log10(0.05), linetype = 2) + facet_wrap(~ versione) +
+  labs(x = "calibrated log OR", y = "-log10 calibrated p", colour = NULL, title = "DML: volcano plot") + theme_minimal()
+print(gv); png_g(gv, "fig_dml_volcano", w = 11)
+if (exists("plr")) { gp <- ggplot(dml_fin[versione == VERSIONI_DML[1]], aes(beta, theta_plr, colour = fifelse(is.na(tipo), "unlabelled", tipo))) +
+  geom_point() + labs(x = "log OR (post-double selection)", y = "theta (PLR with cross-fitting)", colour = NULL,
+                      title = "Robustness: main estimator vs partially linear") + theme_minimal()
+  print(gp); png_g(gp, "fig_dml_pds_vs_plr") }
+```
+
+# A9. Comparison of LASSO and DML (rule of the analysis plan)
+
+```{r v12-9-confronto}
+v1 <- VERSIONI_DML[1]; dA <- dml_fin[versione == v1]
+base <- data.table(feature = cand); base[lab, on = "feature", tipo := i.tipo]
+base[, sel_lasso := feature %in% selez("LASSO") & coefs$LASSO[feature] > 0]
+base[, sel_dml_raw := feature %in% dA[p_fdr_raw < 0.05 & OR > 1, feature]]
+base[, sel_dml := feature %in% dA[p_fdr < 0.05 & OR_cal > 1, feature]]
+## "leave-one-group-out" calibration: each negative group evaluated with mu, tau estimated without it
+gruppi_neg <- unique(lab[tipo == "negativo", gruppo]); logo <- character(0)
+for (g in gruppi_neg) { cod_g <- lab[gruppo == g, feature]; cb <- calibra(dA, escludi = cod_g)
+  x <- dA[feature %in% cod_g & !is.na(beta)]; z <- (x$beta - cb["mu"]) / sqrt(x$se^2 + cb["tau"]^2)
+  logo <- c(logo, x$feature[2 * pnorm(-abs(z)) < 0.05 & z > 0]) }
+base[, sel_dml_logo := fifelse(tipo %in% "negativo", feature %in% logo, sel_dml)]
+metodi <- c("sel_lasso", "sel_dml_raw", "sel_dml", "sel_dml_logo")
+conf <- rbindlist(lapply(metodi, function(m) { s <- base[get(m) == TRUE]
+  data.table(metodo = m, selezionate = nrow(s), positivi = sum(s$tipo %in% "positivo"), negativi = sum(s$tipo %in% "negativo"),
+             recall = round(sum(s$tipo %in% "positivo") / sum(base$tipo %in% "positivo"), 2),
+             quota_negativi = round(sum(s$tipo %in% "negativo") / sum(base$tipo %in% "negativo"), 2)) }))
+print(conf)
+et <- base[!is.na(tipo)]; set.seed(SEED)
+bt <- t(replicate(B_CONF, { b <- et[sample(.N, replace = TRUE)]
+  c(d_neg = mean(b[tipo == "negativo", sel_lasso]) - mean(b[tipo == "negativo", sel_dml]),
+    d_rec = mean(b[tipo == "positivo", sel_lasso]) - mean(b[tipo == "positivo", sel_dml])) }))
+q <- apply(bt, 2, quantile, c(.5, .025, .975), na.rm = TRUE); print(round(q, 3))
+cat("SAP rule: DML 'gains' if the share of negatives selected is lower (d_neg > 0, CI above 0)",
+    "without losing recall (d_rec with a CI that includes 0).\n")
+salva(list(conf = conf, bootstrap = q, base = base), "confronto"); csv(conf, "confronto_lasso_dml"); csv(base, "confronto_per_diagnosi")
+gc1 <- ggplot(melt(conf[, list(metodo, positivi, negativi)], id.vars = "metodo"), aes(metodo, value, fill = variable)) +
+  geom_col(position = "dodge", width = 0.6) + geom_text(aes(label = value), position = position_dodge(0.6), vjust = -0.3) +
+  labs(x = NULL, y = "Number of control codes", fill = NULL, title = "LASSO vs DML: controls selected") + theme_minimal()
+print(gc1); png_g(gc1, "fig_confronto_lasso_dml")
+sc <- merge(sel_tab[feature %in% cand, list(feature, OR_lasso, tipo)], dA[, list(feature, OR_cal, p_fdr)], by = "feature")
+gc2 <- ggplot(sc, aes(OR_lasso, OR_cal, colour = fifelse(is.na(tipo), "unlabelled", tipo))) + geom_point() +
+  scale_x_log10() + scale_y_log10() + geom_hline(yintercept = 1, linetype = 2) + geom_vline(xintercept = 1, linetype = 2) +
+  labs(x = "Penalised OR (LASSO)", y = "Calibrated OR (DML)", colour = NULL, title = "LASSO vs DML by diagnosis") + theme_minimal()
+print(gc2); png_g(gc2, "fig_confronto_scatter")
+```
+
+# A10. Triangulation and on/off-label tag (thesis 4.8)
+
+```{r v12-10-triangolazione}
+ON_LABEL <- c(epilessia = "^ICD10_G4[01]|^ICPC2_N88$",
+              dolore_neuropatico_periferico = "^ICD10_G6[2-3]|^ICD10_G530|^ICD10_B022|^ICPC2_N94$|^ICPC2_S70$",
+              ansia_generalizzata = "^ICD10_F411|^ICPC2_P74$")
+etich <- function(f) { r <- names(ON_LABEL)[vapply(ON_LABEL, function(p) grepl(p, f), logical(1))]; if (length(r)) paste("on-label:", r[1]) else "off-label" }
+tri <- data.table(feature = cand)
+tri <- merge(tri, sel_tab[, list(feature, n_metodi, OR_lasso, tipo, gruppo)], by = "feature", all.x = TRUE)
+tri <- merge(tri, cd[, list(feature, forza, diretto)], by = "feature", all.x = TRUE)
+tri <- merge(tri, dml_fin[versione == VERSIONI_DML[1], list(feature, OR_cal, p_fdr, E_value)], by = "feature", all.x = TRUE)
+tri[, `:=`(voto_screening = n_metodi >= 3, voto_scoperta = diretto %in% TRUE, voto_dml = p_fdr < 0.05 & OR_cal > 1 & !is.na(p_fdr))]
+tri[, n_voti := voto_screening + voto_scoperta + voto_dml][, etichetta := vapply(feature, etich, "")]
+setorder(tri, -n_voti, p_fdr); print(tri[1:40]); salva(tri, "triangolazione"); csv(tri, "triangolazione")
+tv <- melt(head(tri[n_voti >= 2], 40)[, list(feature, n_voti, screening = voto_screening, scoperta = voto_scoperta, DML = voto_dml)],
+           id.vars = c("feature", "n_voti"))
+gt <- ggplot(tv, aes(variable, reorder(feature, n_voti), fill = value)) + geom_tile(colour = "white") +
+  scale_fill_manual(values = c("FALSE" = "grey90", "TRUE" = "#1baf7a"), labels = c("no", "yes"), name = NULL) +
+  labs(x = NULL, y = NULL, title = "Triangulation: approaches that point to each diagnosis") + theme_minimal()
+print(gt); png_g(gt, "fig_triangolazione", h = 10)
+```
+
+# A11. Summary and saving
+
+```{r v12-11-riepilogo}
+if (length(GRAFICI)) { pdf(file.path(DIR_OUT, "TUTTI_I_GRAFICI_v12.pdf"), width = 11, height = 8)
+  for (nm in names(GRAFICI)) print(GRAFICI[[nm]] + labs(caption = nm)); dev.off() }
+tabelle <- Filter(Negate(is.null), list(verifica_controlli = if (exists("cod")) cod, or_controlli = if (exists("tab_or")) tab_or,
+  screening = if (exists("riass")) riass, selezioni = if (exists("sel_tab")) sel_tab, scoperta = if (exists("cd")) cd,
+  rfci = if (exists("rfci")) rfci, dml = if (exists("dml_fin")) dml_fin, confronto = if (exists("conf")) conf,
+  triangolazione = if (exists("tri")) tri))
+if (requireNamespace("openxlsx", quietly = TRUE))
+  openxlsx::write.xlsx(lapply(tabelle, as.data.frame), file.path(DIR_OUT, "TUTTE_LE_TABELLE_v12.xlsx"), overwrite = TRUE)
+save(list = intersect(c("X", "lab", "scr_cols", "coefs", "riass", "sel_tab", "cd", "rfci", "dml_fin", "conf", "tri", "or_controlli"), ls()),
+     file = file.path(DIR_OUT, "risultati_pipeline_v12.RData"))
+cat("Controls among the candidates: positives", length(intersect(pos, scr_cols)), "| negatives", length(intersect(neg, scr_cols)), "\n")
+print(riass); if (exists("conf")) print(conf)
+cat("Files in", DIR_OUT, ":\n"); print(list.files(DIR_OUT))
+```
+

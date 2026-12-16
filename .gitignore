@@ -1,0 +1,7 @@
+.Renviron
+*.rds
+*.RData
+*.Rhistory
+checkpoint/
+output*/
+*.html
