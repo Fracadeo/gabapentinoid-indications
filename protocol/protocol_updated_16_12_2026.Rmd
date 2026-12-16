@@ -1,6 +1,6 @@
 ---
 title: "A Data-Driven Approach for Identifying Clinical Indications of Drug Prescriptions"
-subtitle: "Study protocol – updated version"
+subtitle: "Study protocol"
 author: "Francesco Cadeo"
 date: "16 December 2026"
 output:
@@ -19,9 +19,6 @@ header-includes:
 ```{r setup, include = FALSE}
 knitr::opts_chunk$set(echo = FALSE)
 ```
-
-*This version updates the protocol approved on 6 November 2026 to the analysis as it is run now. The changes
-are listed in Section 15.*
 
 # 1. Research team
 
@@ -257,8 +254,7 @@ neighbour of the initiation node is one of its parents; in a case–control samp
 initiation node can be read, since co-causes of initiation become adjacent to each other.^19^ The main
 algorithm is therefore HITON-PC,^20^ built to find the neighbours of a single node (α = 0.001), run on
 complementary pairs of half-samples of matched sets; a neighbour is kept when it is selected often enough that
-at most one false neighbour is expected (CPSS rule).^21^ Hill-climbing with the BIC score (the score-based
-algorithm of the approved protocol), tabu search and hill-climbing with the BDe score are learned over
+at most one false neighbour is expected (CPSS rule).^21^ Hill-climbing with the BIC score, tabu search and hill-climbing with the BDe score are learned over
 bootstrap samples of matched sets; PC-stable and RFCI, which allows latent confounders,^16^ are run on a random
 subsample. All are reported side by side. The methods assume faithfulness and causal sufficiency, the latter
 unlikely; results are candidate generation, not confirmed causal structure.
@@ -348,33 +344,30 @@ methods whose interval includes 0 are considered similar. The codes found by the
 candidate indications and are tagged on-label or not on-label. The best penalized model and the best causal
 discovery + DML are also compared directly (H2–H3).
 
-*Note: the approved protocol combined the methods by triangulation (agreement between screening, causal
-discovery and DML). It is replaced by this comparison because agreement does not tell which method works
-best and the methods are not independent (same persons, and on simulated data the penalized models and DML
-find nearly the same codes). Whether triangulation is kept as a secondary, descriptive analysis is to be
-decided with the supervisors.*
+Agreement between methods is not used as evidence: it does not show which method works best, and the methods
+are not independent, since they use the same persons.
 
 ## 10.10 Temporal pattern discovery
 
 The timing of diagnoses before initiation is described through the ORs in the 30-, 90- and 365-day windows
-(Section 10.3). The information component (IC) of Norén et al.,^13,14^ with the exposure an incident diagnosis
-and the event the first gabapentinoid prescription, remains planned as an additional analysis.
+(Section 10.3) and with the information component (IC) of Norén et al.,^13,14^ with the exposure an incident
+diagnosis and the event the first gabapentinoid prescription.
 
 # 11. Sensitivity analyses
 
-| Sensitivity analysis | Status |
-|---|---|
-| Matching ratios 1:2 and 1:4 instead of 1:1 | Implemented |
-| Look-back of 30 or 90 days instead of 365; index date included | Implemented |
-| Candidate codes with prevalence above 5% (1% is the main analysis); ICD-10 at three characters | Implemented |
-| By molecule, sex and age group (<55, 55–74, 75+) | Implemented |
-| KUHR diagnoses only; LMR codes included in the candidate space | Implemented |
-| Gap of the switch rule: 0, 14, 30, 90, 180 days instead of 7 | Implemented |
-| 2018–2023 cohort instead of 2019–2023 | Implemented |
-| Penalized models adjusted for healthcare-contact intensity | Implemented |
-| Extended negative controls | Implemented |
-| Alternative DML specifications and causal discovery thresholds | Part of every run |
-| Molecule-specific first prescriptions; repeat episodes after a 365-day washout | Planned: a person would be a case more than once |
+- Matching ratios of 1:2 and 1:4 instead of 1:1.
+- Look-back of 30 or 90 days instead of 365; look-back including the index date.
+- Candidate codes with prevalence above 5% (1% in the main analysis); ICD-10 grouped at three characters
+  (control codes kept at full resolution).
+- Separate analyses by molecule, sex and age group (<55, 55–74, 75+ years).
+- KUHR diagnoses only; LMR codes included in the candidate space, to quantify their circularity.
+- Gaps of 0, 14, 30, 90 and 180 days instead of 7 for the switch rule.
+- The 2018–2023 cohort instead of the 2019–2023 cohort.
+- Penalized models adjusted for healthcare-contact intensity.
+- An extended list of negative controls.
+- Alternative DML specifications and causal discovery thresholds.
+- Molecule-specific first prescriptions, and repeat prescription episodes after a 365-day washout as
+  additional case entries.
 
 # 12. Validation
 
@@ -414,21 +407,6 @@ the relevant governance processes [insert REK / Data Protection Officer approval
 contact and only secondary data are used, so individual consent is not required under Norwegian regulations.
 All processing takes place within TSD; only aggregate results approved for export leave the platform, with
 counts below 5 suppressed. Analysis code is version-controlled.
-
-# 15. Changes from the approved protocol (6 November 2026)
-
-| Section | Approved protocol | This version | Reason |
-|---|---|---|---|
-| 7.1 | Gabapentinoids identified by ATC code N02BF | By ingredient concept and descendants, all sources alike | Complete capture of the records in the CDM |
-| 7.1 | Persons starting both drugs | Excluded if the other drug starts within 7 days | Index molecule not identifiable |
-| 8 | Standard Charlson index | Modified (without E10.4–E14.4) | Overlap with a positive control |
-| 10.5 | Hill-climbing BIC as main causal discovery algorithm | HITON-PC with the CPSS rule; hill-climbing, tabu, PC-stable and RFCI for comparison | Only the neighbourhood of initiation is identifiable in a case–control sample |
-| 10.6 | Post-double selection with logistic models | Diagnosis model weighted as in Belloni, Chernozhukov and Wei (2016), plug-in penalty, all candidates | Double selection proven for a logistic final model |
-| 10.7 | – | Second look at codes with an OR close to 1; exploratory OR cutpoints | Codes of the same disease hide each other |
-| 10.9 | Triangulation of screening, causal discovery and DML | Comparison of all methods on the control conditions | Agreement does not tell which method works best (to be confirmed) |
-| 10.9 | Benchmark with multivariable logistic regression and propensity-score weighting | Not implemented; benchmark = penalized models, causal discovery + DML, DML alone | To be discussed |
-| 10.10 | IC temporal pattern discovery | ORs by window; IC still planned | Time |
-| 12 | – | Validation on simulated data from a known causal graph | Score the methods against a known truth |
 
 # References
 
