@@ -1,0 +1,456 @@
+---
+title: "A Data-Driven Approach for Identifying Clinical Indications of Drug Prescriptions"
+subtitle: "Study protocol – updated version"
+author: "Francesco Cadeo"
+date: "16 December 2026"
+output:
+  word_document:
+    toc: true
+  pdf_document:
+    toc: true
+    latex_engine: xelatex
+header-includes:
+  - \usepackage{newunicodechar}
+  - \newunicodechar{≥}{\ensuremath{\geq}}
+  - \newunicodechar{α}{\ensuremath{\alpha}}
+  - \newunicodechar{×}{\ensuremath{\times}}
+---
+
+```{r setup, include = FALSE}
+knitr::opts_chunk$set(echo = FALSE)
+```
+
+*This version updates the protocol approved on 6 November 2026 to the analysis as it is run now. The changes
+are listed in Section 15.*
+
+# 1. Research team
+
+| Name | Role / title | Affiliation |
+|---|---|---|
+| Hedvig Marie Egeland Nordeng, PhD | Professor and Head, PharmacoEpidemiology and Drug Safety (PharmaSafe) Research Group, Department of Pharmacy – Supervisor | University of Oslo |
+| Hayati Saeed, PhD | Researcher in Biostatistics and Pharmacoepidemiology, PharmaSafe Research Group – Co-supervisor / Principal Investigator | University of Oslo |
+| Anna Cantarutti, PhD | Professor in Biostatistics and Pharmacoepidemiology – Co-supervisor | Università degli Studi di Milano-Bicocca |
+| Francesco Cadeo | MSc student, Biostatistics – Erasmus Traineeship student / Analyst / Main author | Università degli Studi di Milano-Bicocca |
+
+# 2. Study timeline
+
+| Period | Aim |
+|---|---|
+| Sep 2026 – Nov 2026 | Study protocol and statistical analysis plan; data extraction in the OMOP CDM; preliminary results |
+| Nov 2026 – Dec 2026 | Cohorts, risk-set matching, analysis pipeline; pilot on simulated data; first run of all methods on the real data |
+| Dec 2026 – Jan 2027 | Discussion of the screening, causal discovery and DML results; sensitivity analyses and validation |
+| Jan 2027 – Feb 2027 | Thesis and manuscript for journal submission |
+
+# 3. Rationale and background
+
+Identifying the clinical indications behind drug prescribing is fundamental for pharmacoepidemiologic
+research, comparative effectiveness studies, drug safety investigations and confounding control.^1^ Healthcare
+databases, however, do not link a prescription to the clinical reason for it. Researchers therefore infer
+indications from diagnosis codes recorded before treatment starts, which is difficult in high-dimensional
+registry data such as the Norwegian Prescribed Drug Registry (NorPD), the Norwegian Patient Registry (NPR) and
+the Primary Health Care Reimbursement Database (KUHR), where a person may have hundreds of diagnosis codes.
+
+Many diagnoses are correlated and may be true indications, proxies of disease severity, comorbidities,
+markers of healthcare use or spurious associations. Conventional high-dimensional approaches (penalized
+regression, multivariable regression, propensity scores) adjust for every available code but cannot tell
+whether a code acts as a confounder, a mediator or a collider; association-based screening alone cannot
+separate direct prescribing indications from indirect or non-causal associations.^2^
+
+Double Machine Learning (DML)^3^ estimates conditional associations in high-dimensional settings while
+reducing model misspecification bias. Causal discovery algorithms^4,5^ propose a dependency graph among
+diagnoses instead of treating them all as equally valid adjustment variables. Because a diagnosis code is not
+a manipulable exposure, the study is framed as a benchmarking exercise: known, labelled indications are used
+as positive controls to evaluate the methods, rather than as a search for "true" causal indications.
+
+Gabapentinoids (gabapentin, ATC N02BF01; pregabalin, ATC N02BF02) are an ideal case study: they have
+established labelled indications (epilepsy, peripheral neuropathic pain and, for pregabalin, generalized
+anxiety disorder)^6,11,12^ and frequent off-label use, so the recovery of known indications can be measured.
+
+# 4. Aims, research question and hypotheses
+
+**Primary aim.** To benchmark causal machine learning and conventional high-dimensional methods on their
+ability to recover the established indications of gabapentinoid prescribing from linked Norwegian registry data.
+
+**Secondary aims**
+
+- To screen the diagnosis space with six penalized regressions (LASSO, Elastic Net, ridge, SLOPE,
+  L0-regularized regression and the Dantzig selector) and compare them on the control conditions.
+- To use causal discovery as a candidate-generation step: algorithms that find the direct neighbours of
+  gabapentinoid initiation (HITON-PC as the main algorithm; hill-climbing, tabu search, PC-stable and RFCI for
+  comparison), with temporal knowledge and resampling stability.
+- To estimate, for each candidate diagnosis, the adjusted association with initiation by DML, calibrated on
+  negative controls.
+- To compare all methods on the control conditions, find which perform best and which perform similarly, and
+  propose candidate off-label indications from the codes found by the best method. The methods are compared,
+  not combined.
+- To compare gabapentin and pregabalin, scoring each molecule against its own labelled indications.
+- To examine the timing of candidate diagnoses before the first prescription (30, 90 and 365 days).
+
+**Research question.** How well can causal machine learning and conventional high-dimensional methods
+identify, from linked registry data, the diagnosis codes that correspond to the established indications of
+gabapentinoid prescribing?
+
+**Hypotheses.** Candidate codes fall into three groups: labelled indications, plausible off-label indications
+and codes that are not indications. Four hypotheses are evaluated with the metrics of Section 10.8; differences
+between methods have confidence intervals from a paired bootstrap over the control codes.
+
+- **H1** – Every method ranks the labelled indications (positive controls) above unrelated conditions
+  (negative controls).
+- **H2** – Methods that use structural information (causal discovery followed by DML) rank the labelled
+  indications higher than purely associational methods.
+- **H3** – Structural methods separate a genuine indication from conditions merely correlated with it better
+  than associational methods.
+- **H4** – A molecule-specific indication ranks high for its own molecule only: generalized anxiety disorder
+  is associated with pregabalin but not, or much less, with gabapentin.
+
+# 5. Study design and population
+
+Population-based study of secondary, routinely collected data from linked Norwegian registries within TSD
+project P1380. The population comprises all residents, of any sex and age, with a first gabapentinoid
+prescription and at least one year of observation before it. Gabapentinoid initiators (cases) are compared with
+non-initiators selected by risk-set (incidence-density) sampling, i.e. a nested case–control design
+(Section 10.2). The 1:1 matched design is the primary analysis; designs with two and four controls per case are
+alternatives.
+
+Two cohorts are described: the 2018–2023 cohort includes all eligible new users; the 2019–2023 cohort, the
+study cohort, is restricted to index dates from 1 January 2019 (Section 7.2).
+
+The analysis has four steps: (1) penalized-regression screening of all candidate diagnoses; (2) causal
+discovery around the initiation node; (3) DML estimation of the adjusted association of each candidate
+diagnosis; (4) comparison of all methods on the control conditions. The study follows the RECORD-PE reporting
+guideline.^7^
+
+# 6. Data sources
+
+Individual-level data are linked through pseudonymized identification numbers. All data are stored and
+analysed only within TSD; no individual-level data leave the platform.
+
+| Data source | Information used | Years |
+|---|---|---|
+| Norwegian Prescribed Drug Registry (NorPD) | All dispensed prescriptions: ATC codes, dispensing dates, reimbursement codes (LMR) | 2018–2023 |
+| Norwegian Patient Registry (NPR) | Specialist and hospital care: ICD-10 diagnoses, drugs given in hospital, dates | 2018–2023 |
+| Primary Health Care Reimbursement Database (KUHR) | Primary care contacts: ICPC-2 (and some ICD-10) diagnoses, contact dates, provider type | 2008–2023 |
+
+Table 1. Data sources.
+
+# 7. Cohort definition, index date, exposure, outcome and candidate indications
+
+## 7.1 Eligibility and cohort derivation
+
+Eligibility: at least 12 months of observation before the index date, and available NPR and KUHR data.
+
+Derivation: (i) all records of gabapentin and pregabalin in the CDM `drug_exposure` table, identified only by
+drug concept (the two ingredient concepts and all their descendants, never by ATC code), from every source
+alike (NorPD dispensations and drugs recorded in NPR), with no restriction by sex or age; (ii) per person, the
+earliest record is the index date; (iii) at least 12 months of observation before it; (iv) the index record is
+classified by molecule. Each person contributes once. Persons who start the other gabapentinoid within 7 days
+of the index date (the same day included) are excluded and reported as a separate step of the attrition table;
+other gaps are sensitivity analyses. Step 4 keeps persons with at least one NPR/KUHR diagnosis in the look-back
+window; persons without any are described separately (age, sex, time to the next diagnosis).
+
+| Step | Gabapentin | Pregabalin | Both | Total |
+|---|---|---|---|---|
+| 0. All records (prescriptions) | 1,798,482 | 1,103,099 | | 2,901,581 |
+| 1. Individuals with ≥1 prescription (per drug) | 186,008 | 70,788 | 30,391 | 226,405 |
+| 2. First gabapentinoid prescription per person | 178,327 | 47,331 | | 225,658 |
+| 3a. ≥1 year of look-back | 175,327 | 46,420 | | 221,747 |
+| 3b. Index date 2019–2023 (complete NPR look-back) | 130,780 | 25,089 | | 155,869 |
+| 4. ≥1 diagnosis in the look-back | 129,467 | 24,747 | | 154,214 |
+
+Table 2. Attrition of the 2019–2023 study cohort. Step 0 counts records, the following steps persons. The loss
+at step 2 includes the persons who received both drugs (each assigned to the molecule dispensed first) and the
+747 who started both within 7 days.
+
+## 7.2 Choice of the study cohort: avoiding prevalent-user bias
+
+NorPD and NPR start in 2018. A person whose first dispensation in the data falls in 2018 may have been treated
+before and enter the cohort as a "new" user although a prevalent user; in addition, before 2019 the 12-month
+look-back is not covered by NPR. The number of apparent new users in 2018 (44,208 gabapentin, 21,137
+pregabalin) is 1.7 and 4.3 times the annual mean of 2019–2023, while from 2019 the numbers are stable.
+Restricting the index date to 2019–2023 removes 65,878 persons (29.8%) without changing the age and sex
+structure and lowers the share of pregabalin from 20.9% to 16.0%. The 2019–2023 cohort is therefore the study
+cohort; the 2018–2023 cohort is reported for comparison and used in a sensitivity analysis.
+
+## 7.3 Exposure and outcome
+
+The outcome is initiation of a gabapentinoid (any, primary analysis), of gabapentin, or of pregabalin
+(molecule-specific runs). In the causal discovery and DML steps each candidate diagnosis is in turn the
+exposure and initiation is the outcome. Because a diagnosis is not a manipulable exposure, the estimates are
+adjusted conditional associations, not causal effects.
+
+## 7.4 Candidate indications
+
+Candidate indications are the NPR (ICD-10) and KUHR (ICPC-2, and ICD-10 recorded in KUHR) diagnoses in the 365
+days strictly before the index date; diagnoses on the index date are excluded because they may belong to the
+consultation in which the drug was prescribed. All diagnoses in the window are kept, so a person contributes
+several candidates. The candidate space includes codes recorded in at least 1% of the matched sample, plus all
+control codes. ICD-10 codes are kept at four characters and ICPC-2 at three; control codes are always at full
+resolution (F41.1 is never collapsed into F41).
+
+Diagnoses recorded with LMR (the reimbursement code declared with the prescription) are excluded from the
+candidate space because they are tied to the act of prescribing (circularity). They are used separately for
+validation (Section 12).
+
+# 8. Covariates
+
+Sex, age at the index date, calendar year, the Charlson Comorbidity Index and the intensity of healthcare
+contact (number of distinct days with a recorded diagnosis in the look-back window). The Charlson index uses
+the Quan ICD-10 mapping with the original weights, computed in the same 12-month window for cases and
+controls, and is modified by removing E10.4–E14.4 (diabetes with neurological complications), which overlap
+with the positive control painful diabetic neuropathy. The modified index is used for matching and adjustment.
+
+# 9. OMOP Common Data Model
+
+All scripts operate on the OMOP Common Data Model (CDM) of the Observational Health Data Sciences and
+Informatics (OHDSI) community, already available in TSD project P1380 (tables PERSON, OBSERVATION_PERIOD,
+DRUG_EXPOSURE, CONDITION_OCCURRENCE and the Standardized Vocabularies). Drugs are identified through
+standardized concepts and their descendants, which makes the definitions transparent and the pipeline portable:
+the same scripts can run on any OMOP CDM database without raw data leaving its secure environment. The pipeline
+is written in R (DBI, RPostgres, CDMConnector) and version-controlled; only code and approved aggregate results
+leave TSD.
+
+# 10. Statistical analysis
+
+## 10.1 Descriptive analyses
+
+Characteristics are summarized overall, by molecule and by case/control status (frequencies and percentages;
+means with standard deviations or medians with interquartile ranges). Balance is assessed with standardized
+mean differences (SMD), |SMD| < 0.1 indicating good balance. Further descriptives: switching between
+gabapentinoids (proportions switching within 30, 90, 180 and 365 days, and a Sankey plot of current use);
+drugs co-dispensed around the index date; LMR codes on the index date; the most frequent codes in the 30, 90
+and 365 days before the index date, separately for LMR, KUHR and NPR, in cases and matched controls.
+
+## 10.2 Risk-set matching
+
+For each case, controls are sampled among persons without a gabapentinoid by the case's index date who satisfy
+the same eligibility criteria. Matching is exact on sex and age in completed years; the control's modified
+Charlson index must equal that of the case or differ by at most one point. Controls take the case's index
+date, so all variables are measured over identical windows; no look-forward requirement is imposed, so a
+control may initiate later. Matching is without replacement, in two rounds (50, then 300 candidates per
+unmatched case), choosing the candidate closest in Charlson index. The 1:1 design is primary; an independent
+matching with up to four controls gives the 1:2 and 1:4 alternatives (relative efficiency about
+k/(k+1)).^15^ Quality checks: no control exposed before the index date; identical sex and age; each control
+used once.
+
+## 10.3 Association of the control conditions
+
+For each control group and code, prevalence in cases and matched controls is compared with the prevalence
+ratio (95% CI, log method) and with conditional logistic regression on the matched sets, crude and adjusted for
+healthcare-contact intensity, separately for gabapentin and pregabalin with a molecule × diagnosis
+interaction (extending H4 to all controls). Windows of 30, 90 and 365 days are compared; the OR is expected to
+increase closer to the index date for true indications.
+
+## 10.4 Penalized-regression screening
+
+Six penalized logistic regressions – LASSO, Elastic Net, ridge, SLOPE (target false discovery rate 10%),
+L0-regularized regression and the Dantzig selector – use all candidate diagnoses as binary predictors, with the
+matching variables unpenalized. Matched sets are split into training (70%) and test (30%) parts; tuning
+parameters are chosen by cross-validation with folds defined by matched set, and discrimination is reported as
+the test-set AUC. Coefficients are used only to rank diagnoses; ridge, which does not select, is ranked by
+coefficient magnitude.
+
+## 10.5 Causal discovery
+
+Causal discovery is used for candidate generation. Temporal knowledge is imposed as a blacklist (sex and age
+have no parents; initiation cannot cause earlier diagnoses). Because initiation is the last tier, every
+neighbour of the initiation node is one of its parents; in a case–control sample only the neighbourhood of the
+initiation node can be read, since co-causes of initiation become adjacent to each other.^19^ The main
+algorithm is therefore HITON-PC,^20^ built to find the neighbours of a single node (α = 0.001), run on
+complementary pairs of half-samples of matched sets; a neighbour is kept when it is selected often enough that
+at most one false neighbour is expected (CPSS rule).^21^ Hill-climbing with the BIC score (the score-based
+algorithm of the approved protocol), tabu search and hill-climbing with the BDe score are learned over
+bootstrap samples of matched sets; PC-stable and RFCI, which allows latent confounders,^16^ are run on a random
+subsample. All are reported side by side. The methods assume faithfulness and causal sufficiency, the latter
+unlikely; results are candidate generation, not confirmed causal structure.
+
+## 10.6 Double Machine Learning
+
+For each candidate diagnosis the adjusted association with initiation is estimated with one model for the
+outcome and one for the diagnosis, so that confounders relevant to either are retained. Because the proportion
+of cases is fixed by design, the estimand is on the odds-ratio scale. The primary estimator is post-double
+selection followed by conditional logistic regression on the matched sets (selection on the training part,
+estimation on the test part), adjusted for healthcare-contact intensity. The outcome model is a conditional
+LASSO on the matched sets; the diagnosis model is weighted by the variance of the outcome model, as in the
+double selection of Belloni, Chernozhukov and Wei for generalized linear models,^22^ and both use the
+theory-based (plug-in) penalty. Every diagnosis of the candidate space is estimated.
+
+Estimates are empirically calibrated on the negative controls,^17^ adjusted for multiple testing
+(Benjamini–Hochberg) and accompanied by E-values.^18^ A code is called *found* when its calibrated OR is at
+least 1.5 with an adjusted p below 0.05. Reported as alternatives: the unweighted logistic diagnosis model,
+cross-validated penalties, the estimates restricted to codes recorded in at least 2% of the initiators, a
+version also adjusted for drugs dispensed in the 90 days before the index date, and a cross-fitted partially
+linear estimator with cluster-robust standard errors.
+
+## 10.7 Second look at codes with an OR close to 1
+
+DML adjusts each code for the codes recorded with it, so a code of a real indication can get an OR close to 1
+when the same disease has a second code (for example ICD-10 and ICPC-2). For every code with companion codes
+(codes that more than half of its carriers also have, beyond chance), the primary DML is repeated among the
+persons without them; strong codes (OR ≥ 3 in the training part) are also left out when together they
+accompany the code that often. Companions are chosen on the training part and the OR is estimated on the test
+part. Each code gets a verdict (found, recovered only in the second look, explained by its companions,
+inseparable, too few persons, weak). The penalized models (LASSO, Elastic Net, ridge, Dantzig) receive the same
+second look, with their selected codes confirmed on the test part by conditional logistic regression. OR
+cutpoints from 1.5 to 4 are compared on the control conditions as an exploratory analysis.
+
+## 10.8 Control conditions and metrics
+
+Known indications serve as molecule-specific positive controls. Per the EU product information, gabapentin is
+indicated for epilepsy and for peripheral neuropathic pain such as painful diabetic neuropathy and
+post-herpetic neuralgia;^11^ pregabalin for epilepsy, peripheral and central neuropathic pain and generalized
+anxiety disorder (GAD).^12^ GAD is a positive control for pregabalin only; in a gabapentin-only run its codes
+count neither as known nor as negative. Negative controls are frequent conditions with no expected link with
+gabapentinoids. Known off-label uses are reported as a separate group and never counted as positives. A code is
+a prefix: `G62` covers G62.0–G62.9; ICD-10 and ICPC-2 never mix.
+
+| Group | Condition | ICD-10 | ICPC-2 |
+|---|---|---|---|
+| Positive | Neuropathy | G63.2, G62 | N94 |
+| Positive | Herpes zoster neuralgia | G53.0, B02.2 | S70 |
+| Positive | Generalized anxiety disorder (pregabalin) | F41.1 | P74 |
+| Positive | Epilepsy | G40 | N88 |
+| Negative | Cataract | H25, H26 | F92 |
+| Negative | Otitis media | H65, H66 | H71, H72 |
+| Negative | Conjunctivitis | H10 | F70 |
+| Negative | Warts | B07 | S03 |
+| Negative | Upper respiratory infection | J06 | R74 |
+| Off-label | Radiculopathy / sciatica | M54.1, M54.4, M51.1 | L86 |
+| Off-label | Fibromyalgia | M79.7 | – |
+| Off-label | Trigeminal neuralgia | G50.0 | N92 |
+| Off-label | Restless legs syndrome | G25.8 | N04 |
+
+Table 3. Control conditions. An extended list of negative controls (allergic rhinitis, dermatitis, otitis
+externa, cerumen, skin mycosis, acne, refractive errors, varicose veins) is used in a sensitivity analysis.
+Candidate codes are tagged on-label when they belong to epilepsy (G40–G41, N88), peripheral neuropathic pain
+(G62–G63, G53.0, B02.2, N94, S70) or GAD (F41.1, P74).
+
+Metrics, per method:
+
+- **Known codes found**: share of the positive and off-label control codes found (OR ≥ 1.5, adjusted
+  p < 0.05 on the test part), before and after the second look.
+- **Negative codes found**: share of the negative control codes found (false findings).
+- **Recovery in the top K**: share of the positive controls among the top 10 (and 20) ranked codes, with
+  Wilson 95% CI.
+- **Percentile rank**: median (IQR) percentile rank of the positive controls among all candidates (0% =
+  strongest).
+- **Precision, recall and F1** at the same threshold. Because there is no complete gold standard of true
+  negatives (a flagged code outside the control lists may be a genuine off-label use), precision is
+  interpreted with caution.
+- **Stability**: share of resamples in which each control is recovered.
+
+## 10.9 Comparison of the methods
+
+All methods are compared on the control conditions, never combined: each penalized model, each causal
+discovery algorithm followed by DML on its neighbours of initiation, and DML alone over every candidate. Methods
+are ordered by known codes found, then by fewest negative codes found, then by labelled codes in the top 10.
+Each method's difference from the first has a 95% interval from a paired bootstrap over the control codes;
+methods whose interval includes 0 are considered similar. The codes found by the first method are the
+candidate indications and are tagged on-label or not on-label. The best penalized model and the best causal
+discovery + DML are also compared directly (H2–H3).
+
+*Note: the approved protocol combined the methods by triangulation (agreement between screening, causal
+discovery and DML). It is replaced by this comparison because agreement does not tell which method works
+best and the methods are not independent (same persons, and on simulated data the penalized models and DML
+find nearly the same codes). Whether triangulation is kept as a secondary, descriptive analysis is to be
+decided with the supervisors.*
+
+## 10.10 Temporal pattern discovery
+
+The timing of diagnoses before initiation is described through the ORs in the 30-, 90- and 365-day windows
+(Section 10.3). The information component (IC) of Norén et al.,^13,14^ with the exposure an incident diagnosis
+and the event the first gabapentinoid prescription, remains planned as an additional analysis.
+
+# 11. Sensitivity analyses
+
+| Sensitivity analysis | Status |
+|---|---|
+| Matching ratios 1:2 and 1:4 instead of 1:1 | Implemented |
+| Look-back of 30 or 90 days instead of 365; index date included | Implemented |
+| Candidate codes with prevalence above 5% (1% is the main analysis); ICD-10 at three characters | Implemented |
+| By molecule, sex and age group (<55, 55–74, 75+) | Implemented |
+| KUHR diagnoses only; LMR codes included in the candidate space | Implemented |
+| Gap of the switch rule: 0, 14, 30, 90, 180 days instead of 7 | Implemented |
+| 2018–2023 cohort instead of 2019–2023 | Implemented |
+| Penalized models adjusted for healthcare-contact intensity | Implemented |
+| Extended negative controls | Implemented |
+| Alternative DML specifications and causal discovery thresholds | Part of every run |
+| Molecule-specific first prescriptions; repeat episodes after a 365-day washout | Planned: a person would be a case more than once |
+
+# 12. Validation
+
+**Simulation.** Before the real data, the whole pipeline is run on simulated data with the same structure
+(matched sets, diagnosis codes, controls) generated from a known causal graph. Causal discovery and DML are
+never tuned on it: settings are chosen from the data and the protocol alone, and the known truth is used only
+to score the methods afterwards (precision and recall of the direct causes of initiation).
+
+**LMR codes.** The reimbursement codes declared with the prescription, excluded from the analysis, are an
+independent statement of the prescribing reason. Their concordance with the indications recovered from NPR
+and KUHR is reported as further evidence of validity.
+
+**GAD by sector.** Because F41.1 can be diagnosed in general practice without specialist confirmation, its
+records are broken down by provider type (KUHR) and by mental-health service (NPR), descriptively.
+
+# 13. Strengths and limitations
+
+Strengths are the nationwide linkage of prescriptions, specialist and primary care diagnoses; the very large
+sample; pre-specified positive and negative controls, which turn the comparison of methods into a measurable
+benchmark; and methods with different assumptions compared on the same controls.
+
+Limitations. The indication is not recorded, and the labelled indications are an incomplete gold standard: a
+top-ranked code that is not a control may be a genuine off-label use. Diagnoses are recorded only if the person
+consults; differences in healthcare use between initiators and non-initiators can inflate associations for
+non-specific codes (monitored with the negative controls and addressed by calibration). One disease often has
+several codes (ICD-10 and ICPC-2), which split the signal; general symptoms may stand for a disease that was
+not recorded. Pooling the two drugs can hide molecule-specific indications, which are examined in
+molecule-specific runs. NPR is available only from 2018. Initiators who cannot be matched are mostly
+multimorbid. Causal discovery assumes faithfulness and causal sufficiency, the latter almost certainly
+violated, and in a case–control sample it finds few direct neighbours; its output is candidate generation only.
+Residual and unmeasured confounding cannot be excluded.
+
+# 14. Ethics and data management
+
+The study uses existing pseudonymized registry data held in TSD (project P1380), with access approved through
+the relevant governance processes [insert REK / Data Protection Officer approval number]. There is no patient
+contact and only secondary data are used, so individual consent is not required under Norwegian regulations.
+All processing takes place within TSD; only aggregate results approved for export leave the platform, with
+counts below 5 suppressed. Analysis code is version-controlled.
+
+# 15. Changes from the approved protocol (6 November 2026)
+
+| Section | Approved protocol | This version | Reason |
+|---|---|---|---|
+| 7.1 | Gabapentinoids identified by ATC code N02BF | By ingredient concept and descendants, all sources alike | Complete capture of the records in the CDM |
+| 7.1 | Persons starting both drugs | Excluded if the other drug starts within 7 days | Index molecule not identifiable |
+| 8 | Standard Charlson index | Modified (without E10.4–E14.4) | Overlap with a positive control |
+| 10.5 | Hill-climbing BIC as main causal discovery algorithm | HITON-PC with the CPSS rule; hill-climbing, tabu, PC-stable and RFCI for comparison | Only the neighbourhood of initiation is identifiable in a case–control sample |
+| 10.6 | Post-double selection with logistic models | Diagnosis model weighted as in Belloni, Chernozhukov and Wei (2016), plug-in penalty, all candidates | Double selection proven for a logistic final model |
+| 10.7 | – | Second look at codes with an OR close to 1; exploratory OR cutpoints | Codes of the same disease hide each other |
+| 10.9 | Triangulation of screening, causal discovery and DML | Comparison of all methods on the control conditions | Agreement does not tell which method works best (to be confirmed) |
+| 10.9 | Benchmark with multivariable logistic regression and propensity-score weighting | Not implemented; benchmark = penalized models, causal discovery + DML, DML alone | To be discussed |
+| 10.10 | IC temporal pattern discovery | ORs by window; IC still planned | Time |
+| 12 | – | Validation on simulated data from a known causal graph | Score the methods against a known truth |
+
+# References
+
+1. Walker AM. Confounding by indication. Epidemiology. 1996;7(4):335–336.
+2. Schneeweiss S, Rassen JA, Glynn RJ, Avorn J, Mogun H, Brookhart MA. High-dimensional propensity score adjustment in studies of treatment effects using health care claims data. Epidemiology. 2009;20(4):512–522.
+3. Chernozhukov V, Chetverikov D, Demirer M, Duflo E, Hansen C, Newey W, Robins J. Double/debiased machine learning for treatment and structural parameters. Econom J. 2018;21(1):C1–C68.
+4. Spirtes P, Glymour C, Scheines R. Causation, Prediction, and Search. 2nd ed. MIT Press; 2000.
+5. Chickering DM. Optimal structure identification with greedy search. J Mach Learn Res. 2002;3:507–554.
+6. European Medicines Agency. Lyrica (pregabalin): Summary of Product Characteristics.
+7. Langan SM, Schmidt SA, Wing K, et al. The reporting of studies conducted using observational routinely collected health data statement for pharmacoepidemiology (RECORD-PE). BMJ. 2018;363:k3532.
+8. Desai RJ, Rothman KJ, Bateman BT, Hernandez-Diaz S, Huybrechts KF. A propensity-score-based fine stratification approach for confounding adjustment when exposure is infrequent. Epidemiology. 2017;28(2):249–257.
+9. Desai RJ, Franklin JM. Alternative approaches for confounding adjustment in observational studies using weighting based on the propensity score: a primer for practitioners. BMJ. 2019;367:l5657.
+10. Belloni A, Chernozhukov V, Hansen C. Inference on treatment effects after selection among high-dimensional controls. Rev Econ Stud. 2014;81(2):608–650.
+11. Gabapentin – Summary of Product Characteristics. [Confirm against the Norwegian preparatomtale.]
+12. Pregabalin (Lyrica) – EPAR Product Information. European Medicines Agency. [Confirm against the Norwegian preparatomtale.]
+13. Norén GN, Hopstadius J, Bate A, Star K, Edwards IR. Temporal pattern discovery in longitudinal electronic patient records. Data Min Knowl Discov. 2010;20(3):361–387.
+14. Observational Health Data Sciences and Informatics (OHDSI). IcTemporalPatternDiscovery: temporal pattern discovery for the OMOP Common Data Model. R package.
+15. Ury HK. Efficiency of case-control studies with multiple controls per case: continuous or dichotomous data. Biometrics. 1975;31(3):643–649.
+16. Colombo D, Maathuis MH, Kalisch M, Richardson TS. Learning high-dimensional directed acyclic graphs with latent and selection variables. Ann Stat. 2012;40(1):294–321.
+17. Schuemie MJ, Ryan PB, DuMouchel W, Suchard MA, Madigan D. Interpreting observational studies: why empirical calibration is needed to correct p-values. Stat Med. 2014;33(2):209–218.
+18. VanderWeele TJ, Ding P. Sensitivity analysis in observational research: introducing the E-value. Ann Intern Med. 2017;167(4):268–274.
+19. Borboudakis G, Tsamardinos I. Bayesian network learning with discrete case-control data. In: Proceedings of the 31st Conference on Uncertainty in Artificial Intelligence (UAI). 2015:151–160.
+20. Aliferis CF, Statnikov A, Tsamardinos I, Mani S, Koutsoukos XD. Local causal and Markov blanket induction for causal discovery and feature selection for classification. Part I: algorithms and empirical evaluation. J Mach Learn Res. 2010;11:171–234.
+21. Shah RD, Samworth RJ. Variable selection with error control: another look at stability selection. J R Stat Soc Series B Stat Methodol. 2013;75(1):55–80.
+22. Belloni A, Chernozhukov V, Wei Y. Post-selection inference for generalized linear models with many controls. J Bus Econ Stat. 2016;34(4):606–619.
