@@ -14,7 +14,7 @@ The question is: for which diagnoses are gabapentin and pregabalin started? The 
   5. switching between the two drugs (Sankey);
   6. analysis of the matched sample: ORs of positive and negative controls, screening with six penalised regressions (LASSO, Ridge, Elastic Net, SLOPE, L0, Dantzig), causal discovery (`bnlearn`, `pcalg`), double machine learning with conditional logistic regression, comparison of the methods.
 - `docs/`: the same code as a Word and a PDF document.
-- `protocol/`: the study protocol, updated to the analysis as it is run now (R Markdown and Word).
+- `protocol/`: the study protocol, updated to the analysis as it is run now (Word).
 
 Knitting with the default `params: run: false` gives a document with the code only; `run: true` runs the analysis (inside TSD).
 
